@@ -1,0 +1,30 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+*.log
+
+# PyInstaller
+build/
+dist/
+*.spec
+
+# 临时文件
+*.tmp
+out.tmp
+_tmp_*/
+
+# 编辑器
+.idea/
+.vscode/
+
+# 本机签名材料、自动生成的测试证据不发布
+/build_assets/sign/
+/build_assets/smoke_*.png
+/build_assets/release_report.json
+/build_assets/smoke_report.json
+/build_assets/smoke_shot.png
+
+# Executables stay local; distribute via GitHub Releases.
+*.exe

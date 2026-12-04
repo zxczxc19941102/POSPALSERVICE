@@ -1,0 +1,13 @@
+{
+  "version": "V2.0",
+  "version_tenths": 20,
+  "artifact": "银豹行业切换工具_V2.0.exe",
+  "sha256": "98A24F6065F8B0FD5251966D10609C3CD8C3DB269C2BF3642CD7611EFE6E42AF",
+  "size_bytes": 12330232,
+  "main_sha256": "26338ef7205bcc4cd47af46c4172133b47987fcaf85d96ba4136970fec5c4cfa",
+  "built_at": "2026-12-04T11:19:42.736273+08:00",
+  "tests": "PASS",
+  "signature": "verified, self-signed",
+  "smoke": "PASS, hidden offline standalone GUI",
+  "manual_visible_desktop_check": "not performed"
+}
