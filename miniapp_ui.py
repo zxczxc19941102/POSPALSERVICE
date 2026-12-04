@@ -1,0 +1,230 @@
+"""Tk mini-app configuration tab; all network work stays in AsyncRunner."""
+from __future__ import annotations
+
+import tkinter as tk
+from tkinter import ttk
+
+from miniapp import MiniAppSnapshot, PaymentConfig
+
+
+class MiniAppPanelMixin:
+    """New UI isolated from the existing product/member/promotion panels."""
+
+    def _build_miniapp_panel(self) -> None:
+        self._miniapp_snapshot: MiniAppSnapshot | None = None
+        self._miniapp_token: object | None = None
+        self._miniapp_busy = False
+        self._miniapp_windows: list[tk.Toplevel] = []
+        self.miniapp_panel = panel = ttk.Frame(self.catalog_pane, padding=8)
+        self.catalog_pane.add(panel, text="小程序装修")
+        panel.columnconfigure(0, weight=1)
+        panel.rowconfigure(2, weight=1)
+        panel.rowconfigure(4, weight=2)
+        toolbar = ttk.Frame(panel)
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 5))
+        self.miniapp_fetch_btn = ttk.Button(toolbar, text="获取小程序配置", command=self._on_fetch_miniapp)
+        self.miniapp_fetch_btn.pack(side="left")
+        self.miniapp_status_var = tk.StringVar(master=self, value="请先登录")
+        ttk.Label(toolbar, textvariable=self.miniapp_status_var).pack(side="left", padx=10)
+        self.miniapp_origin_var = tk.StringVar(master=self, value="装修地址：登录后动态读取")
+        address = ttk.Label(panel, textvariable=self.miniapp_origin_var)
+        address.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        address.bind("<Configure>", lambda e: address.configure(wraplength=max(220, e.width)))
+
+        payments = ttk.LabelFrame(panel, text="支付配置（右键查看参数，密钥默认隐藏）", padding=5)
+        payments.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
+        self.miniapp_pay_tree = self._miniapp_table(payments, (
+            ("config_id", "配置ID", 100), ("app_id", "小程序ID(AppID)", 260),
+            ("app_type", "AppType", 90), ("secret", "密钥(AppSecret)", 180)), height=3)
+        self.miniapp_pay_menu = tk.Menu(self.miniapp_pay_tree, tearoff=False)
+        self.miniapp_pay_menu.add_command(label="查看支付参数", command=self._show_miniapp_payment)
+        self.miniapp_pay_tree.bind("<Button-3>", self._miniapp_payment_menu)
+        self.miniapp_pay_tree.bind("<Double-1>", lambda _e: self._show_miniapp_payment())
+        ttk.Label(panel, text="仅查询；不会保存支付参数、同步配置、提交审核或发布版本。", foreground="#666666").grid(
+            row=3, column=0, sticky="w", pady=(0, 6))
+        releases = ttk.LabelFrame(panel, text="发布配置（右键查看明细和接口识别结果）", padding=5)
+        releases.grid(row=4, column=0, sticky="nsew")
+        self.miniapp_release_tree = self._miniapp_table(releases, (
+            ("operations", "操作", 180), ("status", "状态", 140), ("submit_version", "提审版本", 120),
+            ("name", "小程序名称", 220), ("online_version", "线上版本", 120),
+            ("published_at", "最近发布时间", 170), ("app_id", "小程序ID", 200),
+            ("app_type", "APPTYPE", 80)), height=5)
+        self.miniapp_release_menu = tk.Menu(self.miniapp_release_tree, tearoff=False)
+        self.miniapp_release_menu.add_command(label="查看发布明细", command=self._show_miniapp_release)
+        self.miniapp_release_tree.bind("<Button-3>", self._miniapp_release_context_menu)
+        self.miniapp_release_tree.bind("<Double-1>", lambda _e: self._show_miniapp_release())
+
+    @staticmethod
+    def _miniapp_table(parent: ttk.Frame, columns: tuple, *, height: int) -> ttk.Treeview:
+        """Independent horizontal/vertical scrollbars for each configuration list."""
+        tree = ttk.Treeview(parent, columns=tuple(c[0] for c in columns), show="headings", height=height)
+        for key, title, width in columns:
+            tree.heading(key, text=title)
+            tree.column(key, width=width, minwidth=70, stretch=True, anchor="w")
+        ybar = ttk.Scrollbar(parent, orient="vertical", command=tree.yview)
+        xbar = ttk.Scrollbar(parent, orient="horizontal", command=tree.xview)
+        tree.configure(yscrollcommand=ybar.set, xscrollcommand=xbar.set)
+        tree.grid(row=0, column=0, sticky="nsew")
+        ybar.grid(row=0, column=1, sticky="ns")
+        xbar.grid(row=1, column=0, sticky="ew")
+        parent.rowconfigure(0, weight=1)
+        parent.columnconfigure(0, weight=1)
+        return tree
+
+    def _sync_miniapp_button(self) -> None:
+        if hasattr(self, "miniapp_fetch_btn"):
+            self.miniapp_fetch_btn.configure(state="normal" if self._logged_in and not self._miniapp_busy else "disabled")
+
+    def _clear_miniapp_data(self) -> None:
+        """Forget secrets and close sensitive windows at every account boundary."""
+        if not hasattr(self, "miniapp_pay_tree"):
+            return
+        self._miniapp_snapshot = None
+        self._miniapp_token = None
+        self._miniapp_busy = False
+        for window in self._miniapp_windows[:]:
+            if window.winfo_exists():
+                window.destroy()
+        self._miniapp_windows.clear()
+        for tree in (self.miniapp_pay_tree, self.miniapp_release_tree):
+            if tree.get_children():
+                tree.delete(*tree.get_children())
+        self.miniapp_origin_var.set("装修地址：登录后动态读取")
+        self.miniapp_status_var.set("尚未读取" if self._logged_in else "请先登录")
+        self._sync_miniapp_button()
+
+    def _on_fetch_miniapp(self) -> None:
+        if not self._logged_in:
+            self._set_status("请先登录", error=True)
+            return
+        if self._miniapp_busy:
+            return
+        self._clear_miniapp_data()
+        client = self.app.get_client()
+        token = self._miniapp_token = object()
+        account = self._account_key()
+        self._miniapp_busy = True
+        self._sync_miniapp_button()
+        self.miniapp_status_var.set("正在识别装修地址…")
+
+        def current() -> bool:
+            return self._logged_in and token is self._miniapp_token and account == self._account_key() and self.app.get_client() is client
+
+        def progress(message: str) -> None:
+            if current():
+                self.miniapp_status_var.set(message)
+
+        def success(snapshot: MiniAppSnapshot) -> None:
+            if current():
+                self._miniapp_busy = False
+                self._miniapp_token = None
+                self._miniapp_snapshot = snapshot
+                self._render_miniapp(snapshot)
+                self._sync_miniapp_button()
+
+        def failure(_exc: Exception) -> None:
+            if current():
+                self._miniapp_busy = False
+                self._miniapp_token = None
+                # Error details are intentionally not echoed: SSO failures can
+                # carry a token-bearing URL from requests or a server message.
+                message = "读取失败，请检查登录状态、账号权限或网络后重试"
+                self.miniapp_status_var.set(message)
+                self._set_status("小程序配置" + message, error=True)
+                self._sync_miniapp_button()
+
+        self.app.async_runner.submit_progress(client.get_miniapp_configuration, success, failure, progress)
+
+    def _render_miniapp(self, snapshot: MiniAppSnapshot) -> None:
+        """Never insert a secret into a tree cell, status label or raw JSON view."""
+        self.miniapp_origin_var.set("装修地址：" + snapshot.origin + "/wkbv2")
+        for index, config in enumerate(snapshot.payments):
+            secret = "已读取（右键查看）" if config.app_secret else "无" if config.editable else "未检测到编辑入口"
+            self.miniapp_pay_tree.insert("", "end", iid=str(index), values=(config.config_id, config.app_id, config.app_type, secret))
+        if not snapshot.payments:
+            self.miniapp_pay_tree.insert("", "end", iid="empty", values=("无", "无", "无", "无"))
+        columns = self.miniapp_release_tree["columns"]
+        for index, row in enumerate(snapshot.releases):
+            self.miniapp_release_tree.insert("", "end", iid=str(index), values=tuple(row[c] for c in columns))
+        if not snapshot.releases:
+            self.miniapp_release_tree.insert("", "end", iid="empty", values=("无",) * len(columns))
+        self.miniapp_status_var.set(f"支付配置：{len(snapshot.payments)} 条；发布配置：{len(snapshot.releases)} 条")
+        self._set_status("小程序配置读取完成（只读）")
+
+    def _miniapp_payment_menu(self, event: tk.Event) -> None:
+        self._miniapp_context_menu(event, self.miniapp_pay_tree, self.miniapp_pay_menu)
+
+    def _miniapp_release_context_menu(self, event: tk.Event) -> None:
+        self._miniapp_context_menu(event, self.miniapp_release_tree, self.miniapp_release_menu)
+
+    @staticmethod
+    def _miniapp_context_menu(event: tk.Event, tree: ttk.Treeview, menu: tk.Menu) -> None:
+        row = tree.identify_row(event.y)
+        if not row or row == "empty":
+            return
+        tree.selection_set(row)
+        tree.focus(row)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
+
+    def _selected_miniapp_payment(self) -> PaymentConfig | None:
+        selection = self.miniapp_pay_tree.selection()
+        if not self._logged_in or not self._miniapp_snapshot or not selection or selection[0] == "empty":
+            return None
+        index = int(selection[0])
+        return self._miniapp_snapshot.payments[index] if index < len(self._miniapp_snapshot.payments) else None
+
+    def _show_miniapp_payment(self) -> None:
+        config = self._selected_miniapp_payment()
+        if config is None:
+            return
+        window = tk.Toplevel(self)
+        window.title("支付配置参数（只读）")
+        self._miniapp_windows.append(window)
+        body = ttk.Frame(window, padding=16)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        for index, (label, value) in enumerate((("配置ID", config.config_id), ("小程序ID(AppID)", config.app_id), ("AppType", config.app_type))):
+            ttk.Label(body, text=label).grid(row=index, column=0, sticky="w", pady=7, padx=(0, 12))
+            entry = ttk.Entry(body, width=48)
+            entry.insert(0, value)
+            entry.configure(state="readonly")
+            entry.grid(row=index, column=1, sticky="ew")
+        ttk.Label(body, text="密钥(AppSecret)").grid(row=3, column=0, sticky="w", pady=7, padx=(0, 12))
+        secret = ttk.Entry(body, width=48, show="●")
+        secret.insert(0, config.app_secret if config.app_secret else "无")
+        secret.configure(state="readonly")
+        secret.grid(row=3, column=1, sticky="ew")
+        revealed = tk.BooleanVar(master=window, value=False)
+        ttk.Checkbutton(body, text="显示密钥（仅本次窗口）", variable=revealed,
+                        command=lambda: secret.configure(show="" if revealed.get() else "●")).grid(row=4, column=1, sticky="w", pady=8)
+        ttk.Label(body, text="不保存、不上传密钥；关闭或切换账号后清除本窗口。", foreground="#666666").grid(row=5, column=0, columnspan=2, sticky="w", pady=8)
+        self._place_child_window(window, 620, 300)
+
+    def _show_miniapp_release(self) -> None:
+        selection = self.miniapp_release_tree.selection()
+        snapshot = self._miniapp_snapshot
+        if not self._logged_in or not snapshot or not selection or selection[0] == "empty":
+            return
+        index = int(selection[0])
+        if index >= len(snapshot.releases):
+            return
+        row = snapshot.releases[index]
+        window = tk.Toplevel(self)
+        window.title("小程序发布配置（只读）")
+        self._miniapp_windows.append(window)
+        body = ttk.Frame(window, padding=16)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        fields = [(self.miniapp_release_tree.heading(key)["text"], row[key]) for key in self.miniapp_release_tree["columns"]]
+        fields.extend([
+            ("发布版本接口", "POST " + snapshot.release_endpoint if snapshot.release_endpoint else "未识别"),
+            ("请求参数", "appid：当前行小程序ID" if snapshot.release_endpoint else "-"),
+            ("执行情况", "仅从真实前端识别，未调用；前端还会处理订阅模板，不能直接跳过前置流程。"),
+        ])
+        for i, (label, value) in enumerate(fields):
+            ttk.Label(body, text=label).grid(row=i, column=0, sticky="nw", pady=6, padx=(0, 12))
+            ttk.Label(body, text=value, wraplength=470).grid(row=i, column=1, sticky="nw", pady=6)
+        self._place_child_window(window, 680, 530)

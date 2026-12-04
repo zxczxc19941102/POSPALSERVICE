@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 0, 0, 0),
-    prodvers=(2, 0, 0, 0),
+    filevers=(2, 1, 0, 0),
+    prodvers=(2, 1, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         '080404b0',
         [StringStruct('CompanyName', 'Codebuddysoft'),
          StringStruct('FileDescription', '银豹后台 · 行业切换工具'),
-         StringStruct('FileVersion', '2.0.0.0'),
+         StringStruct('FileVersion', '2.1.0.0'),
          StringStruct('InternalName', 'PospalIndustrySwitcher'),
          StringStruct('LegalCopyright', 'Copyright (C) 2026 Codebuddysoft'),
-         StringStruct('OriginalFilename', '银豹行业切换工具_V2.0.exe'),
+         StringStruct('OriginalFilename', '银豹行业切换工具_V2.1.exe'),
          StringStruct('ProductName', '银豹行业切换工具'),
-         StringStruct('ProductVersion', '2.0.0.0')])
+         StringStruct('ProductVersion', '2.1.0.0')])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]

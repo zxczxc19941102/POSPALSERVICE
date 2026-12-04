@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-银豹(Pospal)后台「行业切换」工具（单文件版）
+银豹(Pospal)后台「行业切换」工具
 
 流程：登录 -> 展示账号数据 -> 两级行业联动切换并保存
 - GUI：tkinter/ttk（标准库），启动快，禁止重型 GUI 框架
@@ -24,6 +24,9 @@ from html.parser import HTMLParser
 from tkinter import messagebox, ttk
 from tkinter import font as tkfont
 from urllib.parse import urlsplit
+
+from miniapp import MiniAppReader, MiniAppReadError, MiniAppSnapshot
+from miniapp_ui import MiniAppPanelMixin
 
 # ============================================================
 # 行业枚举（服务端前端硬编码固定中文值，原样内置，不请求其他接口）1
@@ -840,8 +843,7 @@ class PospalClient:
 
     def login(self, username, password):
         """登录：1 个 POST，明文提交表单"""
-        # Global stop closes the previous session; a fresh login is the explicit resume boundary.
-        self._cancel_event.clear()
+        self._raise_if_cancelled()
         resp = self._request(
             "POST", self.LOGIN_URL,
             headers={"Referer": self.SIGNIN_PAGE},
@@ -1065,6 +1067,34 @@ class PospalClient:
     def _discard_worker_session(self, worker) -> None:
         with self._session_lock:
             self._worker_sessions.discard(worker)
+
+    def fork_authenticated(self) -> "PospalClient":
+        """Copy the current login into an isolated cancellation generation."""
+        fresh = PospalClient()
+        session = self._clone_worker_session()
+        self._discard_worker_session(session)
+        fresh.session.close()
+        fresh.session = session
+        for name in ("account_origin", "INFO_URL", "UPDATE_URL", "account_address"):
+            if hasattr(self, name):
+                setattr(fresh, name, getattr(self, name))
+        return fresh
+
+    def get_miniapp_configuration(self, progress=None) -> MiniAppSnapshot:
+        """Fetch account-bound configuration, without save/publish operations."""
+        self._raise_if_cancelled()
+        reader = getattr(self, "_miniapp_reader", None)
+        if reader is None:
+            self._miniapp_reader = reader = MiniAppReader(self._request, self._raise_if_cancelled)
+        try:
+            return reader.load(self.account_origin, progress)
+        except OperationCancelled:
+            raise
+        except MiniAppReadError as exc:
+            raise PospalError(str(exc)) from None
+        except Exception:
+            # Never expose an SSO URL, cookie or arbitrary configuration error.
+            raise PospalError("小程序配置读取失败，请检查登录状态、权限或网络") from None
 
     def abort(self) -> None:
         """Signal cancellation and close active sessions."""
@@ -1448,7 +1478,7 @@ class AsyncRunner:
         def enqueue(callback, payload) -> None:
             if (not self._stopped and not cancel_event.is_set()
                     and generation == self._generation and callback is not None):
-                self._q.put((callback, payload))
+                self._q.put((generation, callback, payload))
 
         def worker():
             try:
@@ -1472,7 +1502,7 @@ class AsyncRunner:
         def enqueue(callback, payload) -> None:
             if (not self._stopped and not cancel_event.is_set()
                     and generation == self._generation and callback is not None):
-                self._q.put((callback, payload))
+                self._q.put((generation, callback, payload))
 
         def worker():
             def progress(payload):
@@ -1496,10 +1526,10 @@ class AsyncRunner:
             return
         while True:
             try:
-                callback, payload = self._q.get_nowait()
+                generation, callback, payload = self._q.get_nowait()
             except queue.Empty:
                 break
-            if callback is not None:
+            if callback is not None and generation == self._generation:
                 try:
                     callback(payload)
                 except Exception as exc:  # noqa: BLE001 - GUI callback errors do not crash the app
@@ -1750,8 +1780,9 @@ class LoginBar(ttk.Frame):
         self.login_btn.config(state="disabled", text="登录中...")
         self._show_error("")
 
+        client = self.app.get_client()
+
         def work():
-            client = self.app.get_client()
             redirect = client.login(username, password)
             return redirect, client.get_info()
 
@@ -1832,7 +1863,7 @@ class LoginBar(ttk.Frame):
 # GUI：主界面
 # ============================================================
 
-class MainFrame(ttk.Frame):
+class MainFrame(MiniAppPanelMixin, ttk.Frame):
     def __init__(self, app):
         super().__init__(app)
         self.app = app
@@ -2001,6 +2032,7 @@ class MainFrame(ttk.Frame):
         self._build_product_panel()
         self._build_customer_panel()
         self._build_promotion_panel()
+        self._build_miniapp_panel()
 
         self.status_var = tk.StringVar(value="就绪")
         tk.Label(self, textvariable=self.status_var, relief="sunken",
@@ -2599,6 +2631,7 @@ class MainFrame(ttk.Frame):
 
     def _clear_catalog_data(self) -> None:
         """????????????????????"""
+        self._clear_miniapp_data()
         self._cancel_product_render()
         self._product_total = None
         self._product_summary = None
@@ -2631,6 +2664,7 @@ class MainFrame(ttk.Frame):
         self.customer_fetch_btn.config(state="normal" if enabled and "customers" not in self._catalog_busy else "disabled")
         self._sync_promotion_button()
         self._sync_product_count_button()
+        self._sync_miniapp_button()
 
     def _on_fetch_catalog(self, kind: str) -> None:
         if self._global_stopped:
@@ -2781,31 +2815,43 @@ class MainFrame(ttk.Frame):
                         row.get("endDatetime", "-"), strip_tags(row.get("status", "")) or "-"))
 
     def _stop_all_operations(self) -> None:
-        """Cancel current UI work and suppress every callback until a new login."""
-        if self._global_stopped:
-            return
-        self._global_stopped = True
-        # Invalidate all token-based callbacks before clearing their state.
+        """Cancel current work, not future manually requested operations."""
         self._trial_token = None
         self._refresh_token = None
         self._product_total_token = None
         self._catalog_tokens.clear()
         self._detail_tokens.clear()
+        self._detail_busy.clear()
         self._catalog_busy.clear()
         self._promotion_busy = False
         self._promotion_token = None
+        self._miniapp_token = None
+        self._miniapp_busy = False
         self._busy = False
-        self._editing = False
+        self._exit_edit()
+        self.save_btn.config(text="保存")
         self._cancel_product_render()
         self.app.async_runner.cancel_all()
-        client = getattr(self.app, "_client", None)
-        if client is not None:
-            client.abort()
-        self._clear_catalog_data()
-        self.login_bar.refresh_btn.config(text="\u5237\u65b0")
+        self.app.cancel_current_client()
+        self._global_stopped = False
+        # Stop may interrupt login before it updates its own busy flag.
+        self.login_bar._reset_button()
+        self.login_bar.refresh_btn.config(text="刷新")
+        self.trial_btn.config(text="升级试用30天")
+        self.stop_all_btn.config(text="停止全部", state="normal")
+        self.miniapp_status_var.set("当前任务已停止，可手动重新获取")
+        self.product_progress_var.set("当前任务已停止，可手动重新获取")
+        self._sync_catalog_buttons()
         self._sync_trial_button()
-        self.edit_btn.config(state="disabled")
-        self._set_status("\u5df2\u505c\u6b62\u5168\u90e8\u64cd\u4f5c\uff0c\u8bf7\u91cd\u65b0\u767b\u5f55\u540e\u7ee7\u7eed")
+        # Buttons remain visually enabled as requested. Their handlers still
+        # enforce login, trial eligibility and industry-edit permissions.
+        pending = list(self.winfo_children())
+        while pending:
+            widget = pending.pop()
+            pending.extend(widget.winfo_children())
+            if isinstance(widget, (ttk.Button, tk.Button, ttk.Checkbutton, tk.Checkbutton)):
+                widget.configure(state="normal")
+        self._set_status("已停止当前全部任务；所有按钮保持启用，可手动重新操作")
 
     def _set_locked(self, locked):
         """未登录锁定主界面：行业不可编辑、账号区显示占位、隐藏配置行"""
@@ -2891,6 +2937,7 @@ class MainFrame(ttk.Frame):
     def _on_trial_upgrade(self) -> None:
         """后台提交一次试用申请，再从当前账号分区重新获取全部账号信息。"""
         if not self._trial_can_submit():
+            self._set_status("请先登录并确认后台试用资格；该账号当前不可领取", error=True)
             return
         username = str(self.info["username"])
         # 提交过的账号保留记录，切换账号或刷新不能再次放开该账号。
@@ -3165,8 +3212,9 @@ class MainFrame(ttk.Frame):
         self._sync_trial_button()
         self._set_status("保存中...")
 
+        client = self.app.get_client()
+
         def work():
-            client = self.app.get_client()
             client.update_industry(first, second_value)
             return client.get_info()  # 成功后重新拉取，等价网页 reload
 
@@ -3272,6 +3320,19 @@ class App(tk.Tk):
                 self._client = PospalClient()
             return self._client
 
+    def cancel_current_client(self) -> None:
+        """Keep login cookies for new actions; old tasks retain an aborted client."""
+        with self._client_lock:
+            old = self._client
+            if old is not None:
+                try:
+                    self._client = old.fork_authenticated()
+                except Exception:
+                    # Cancellation must still win if a cookie/session copy fails.
+                    self._client = None
+                finally:
+                    old.abort()
+
     def reset_client(self):
         """退出登录：关闭并丢弃会话（含 cookie），使旧身份立即失效"""
         with self._client_lock:
@@ -3357,7 +3418,8 @@ def run_silent_self_test(report_path: str) -> int:
         complete()
         report["PASS_fast_product_total"] = frame._product_total == 12345 and not frame._products
         report["PASS_product_metrics"] = frame.product_metrics_var.get() == "库存总量：100.50，总进价：120.00，总售价：300.00"
-        report["PASS_catalog_tabs"] = len(frame.catalog_pane.tabs()) == 3
+        report["PASS_catalog_tabs"] = len(frame.catalog_pane.tabs()) == 4
+        report["PASS_miniapp_panel"] = hasattr(frame, "miniapp_pay_tree") and hasattr(frame, "miniapp_release_tree")
         report["PASS_hidden_window"] = not bool(app.winfo_ismapped())
         report["PASS_promotion_panel"] = hasattr(frame, "promotion_tree") and str(frame.promotion_fetch_btn.cget("state")) == "normal"
         report["PASS_dynamic_address_display"] = frame.number_var.get() == "https://beta64.pospal.cn" and hasattr(frame, "address_menu")

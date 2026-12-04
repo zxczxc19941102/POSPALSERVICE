@@ -214,7 +214,7 @@ class ProductSummaryHiddenTkTests(unittest.TestCase):
         self.assertNotIn(poll_id, self.app.tk.call("after", "info"))
 
     def test_catalog_tabs_and_scrollbars_remain_independent(self) -> None:
-        self.assertEqual(len(self.frame.catalog_pane.tabs()), 3)
+        self.assertEqual(len(self.frame.catalog_pane.tabs()), 4)
         self.assertIsInstance(self.frame.catalog_pane, main.ttk.Notebook)
         commands = [tree.cget("yscrollcommand") for tree in
                     (self.frame.product_tree, self.frame.customer_tree, self.frame.promotion_tree)]
