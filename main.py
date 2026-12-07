@@ -2384,7 +2384,7 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
                 row_index = index // 2
                 ttk.Label(card, text=str(label) + "：", width=14, anchor="e").grid(row=row_index, column=col, sticky="e", padx=(2, 6), pady=3)
                 ttk.Label(card, text=_detail_text(value), anchor="w", justify="left", wraplength=300).grid(row=row_index, column=col + 1, sticky="ew", padx=(0, 14), pady=3)
-        ttk.Button(container, text="关闭", command=window.destroy).grid(row=1, column=0, columnspan=2, pady=(2, 0))
+        ttk.Button(body, text="关闭", command=window.destroy).pack(anchor="e", pady=(0, 4))
 
 
     def _show_promotion_menu(self, event) -> None:
@@ -2843,15 +2843,15 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
         self.product_progress_var.set("当前任务已停止，可手动重新获取")
         self._sync_catalog_buttons()
         self._sync_trial_button()
-        # Buttons remain visually enabled as requested. Their handlers still
-        # enforce login, trial eligibility and industry-edit permissions.
+        # Ordinary controls remain enabled; trial availability must still
+        # reflect the backend eligibility already read for this account.
         pending = list(self.winfo_children())
         while pending:
             widget = pending.pop()
             pending.extend(widget.winfo_children())
-            if isinstance(widget, (ttk.Button, tk.Button, ttk.Checkbutton, tk.Checkbutton)):
+            if widget is not self.trial_btn and isinstance(widget, (ttk.Button, tk.Button, ttk.Checkbutton, tk.Checkbutton)):
                 widget.configure(state="normal")
-        self._set_status("已停止当前全部任务；所有按钮保持启用，可手动重新操作")
+        self._set_status("已停止当前全部任务；其他按钮保持启用，试用按钮按后台资格显示")
 
     def _set_locked(self, locked):
         """未登录锁定主界面：行业不可编辑、账号区显示占位、隐藏配置行"""

@@ -91,7 +91,7 @@ class MainFrameGlobalStopTests(unittest.TestCase):
         self.frame._logged_in = True
         self.frame.info = {"username": "offline-stop-fixture"}
 
-    def test_stop_invalidates_current_work_but_all_buttons_remain_enabled(self):
+    def test_stop_invalidates_work_but_only_eligible_trial_button_can_be_disabled(self):
         frame = self.frame
         frame._busy = True
         frame._catalog_busy.add("products")
@@ -112,9 +112,36 @@ class MainFrameGlobalStopTests(unittest.TestCase):
             pending.extend(widget.winfo_children())
             if isinstance(widget, (main.ttk.Button, main.tk.Button)):
                 buttons.append(widget)
-                self.assertEqual(str(widget.cget("state")), "normal", str(widget))
+                expected = "disabled" if widget is frame.trial_btn else "normal"
+                self.assertEqual(str(widget.cget("state")), expected, str(widget))
         self.assertGreater(len(buttons), 8)
         self.assertIn("已停止当前全部任务", frame.status_var.get())
+
+    def test_stop_restores_trial_state_from_account_bound_backend_eligibility(self):
+        cases = (
+            (True, "offline-stop-fixture", False, True, "normal"),
+            (False, "offline-stop-fixture", False, True, "disabled"),
+            (None, "offline-stop-fixture", False, True, "disabled"),
+            (True, "other-account", False, True, "disabled"),
+            (True, "", False, True, "disabled"),
+            (True, "offline-stop-fixture", True, True, "disabled"),
+            (True, "offline-stop-fixture", False, False, "disabled"),
+        )
+        for available, account, attempted, logged_in, expected in cases:
+            with self.subTest(available=available, account=account, attempted=attempted, logged_in=logged_in):
+                self.frame._logged_in = logged_in
+                self.frame.info.update(trial_available=available, trial_account=account)
+                self.frame._trial_attempted_accounts.clear()
+                if attempted:
+                    self.frame._trial_attempted_accounts.add("offline-stop-fixture")
+                self.frame._busy = True
+                self.frame.trial_btn.configure(state="disabled")
+                with patch.object(self.app.async_runner, "submit") as submit:
+                    self.frame._stop_all_operations()
+                submit.assert_not_called()
+                self.assertEqual(str(self.frame.trial_btn.cget("state")), expected)
+                self.assertEqual(str(self.frame.stop_all_btn.cget("state")), "normal")
+                self.assertEqual(str(self.frame.login_bar.refresh_btn.cget("state")), "normal")
 
     def test_refresh_after_stop_starts_a_new_task(self):
         self.frame._stop_all_operations()

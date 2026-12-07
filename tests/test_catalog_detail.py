@@ -1,6 +1,7 @@
 # -*- coding: utf-8 -*-
 """Offline tests for read-only product/member detail mapping."""
 import unittest
+from unittest.mock import patch
 
 import main
 
@@ -70,6 +71,45 @@ class DetailMappingTests(unittest.TestCase):
         self.assertIn("2030-01-01", text)
         self.assertIn("累计积分", text)
         self.assertNotIn("must-not-display", text)
+
+
+class DetailLayoutTests(unittest.TestCase):
+    def test_customer_close_button_follows_detail_cards_at_right_like_promotion(self):
+        with patch.object(main, "load_config", return_value={}):
+            app = main.App(silent_smoke=True)
+        self.addCleanup(app.reset_client)
+        self.addCleanup(app.destroy)
+        frame = app.main_frame
+        windows = []
+
+        def hide(window, *_):
+            window.withdraw()
+            windows.append(window)
+
+        def close_button(widget):
+            for child in widget.winfo_children():
+                if isinstance(child, main.ttk.Button) and child.cget("text") == "关闭":
+                    return child
+                found = close_button(child)
+                if found is not None:
+                    return found
+            return None
+
+        with patch.object(frame, "_place_child_window", side_effect=hide):
+            frame._open_detail_sections("会员详情", main.build_customer_detail_view({"customer": {"name": "offline"}}))
+            frame._open_promotion_detail({"name": "offline"}, {})
+        customer_close, promotion_close = (close_button(w) for w in windows)
+        self.assertIsNotNone(customer_close)
+        self.assertIsNotNone(promotion_close)
+        for button in (customer_close, promotion_close):
+            self.assertEqual(button.winfo_manager(), "pack")
+            self.assertEqual(button.pack_info()["anchor"], "e")
+            self.assertIsInstance(button.master.master, main.tk.Canvas)
+            self.assertIs(button.master.winfo_children()[-1], button)
+        self.assertFalse(app.winfo_ismapped())
+        self.assertTrue(all(not w.winfo_ismapped() for w in windows))
+        customer_close.invoke()
+        self.assertFalse(windows[0].winfo_exists())
 
 
 if __name__ == "__main__":

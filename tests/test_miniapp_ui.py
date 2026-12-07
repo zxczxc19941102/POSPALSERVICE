@@ -1,6 +1,7 @@
 """Hidden Tk tests: account isolation, privacy and main-thread configuration UI."""
 import threading
 import time
+from types import SimpleNamespace
 import tkinter as tk
 from tkinter import ttk
 import unittest
@@ -74,6 +75,124 @@ class MiniAppHiddenTkTests(unittest.TestCase):
         self.frame._clear_catalog_data()
         self.assertIsNone(self.frame._miniapp_snapshot)
         self.assertFalse(window.winfo_exists())
+
+    def test_secret_copy_requires_plaintext_and_rechecks_after_hiding(self):
+        self.frame._miniapp_snapshot = data = snapshot()
+        self.frame._render_miniapp(data)
+        self.frame.miniapp_pay_tree.selection_set("0")
+        bindings = {}
+        original_bind = ttk.Entry.bind
+
+        def record_bind(widget, sequence, handler, *args):
+            bindings[sequence] = handler
+            return original_bind(widget, sequence, handler, *args)
+
+        with patch.object(self.frame, "_place_child_window", side_effect=lambda w, *_: w.withdraw()):
+            with patch.object(ttk.Entry, "bind", new=record_bind):
+                self.frame._show_miniapp_payment()
+        widgets = self.frame._miniapp_windows[-1].winfo_children()[0].winfo_children()
+        secret = next(w for w in widgets if isinstance(w, ttk.Entry) and w.cget("show"))
+        toggle = next(w for w in widgets if isinstance(w, ttk.Checkbutton))
+        menu = next(w for w in secret.winfo_children() if isinstance(w, tk.Menu))
+        event = SimpleNamespace(x_root=10, y_root=10)
+        with patch.object(secret, "clipboard_clear") as clear, patch.object(secret, "clipboard_append") as append:
+            with patch.object(menu, "tk_popup") as popup, patch.object(menu, "grab_release") as release:
+                self.assertEqual(bindings["<Button-3>"](event), "break")
+                self.assertEqual(str(menu.entrycget(0, "state")), "disabled")
+                menu.invoke(0)
+                self.assertEqual(bindings["<<Copy>>"](), "break")
+                append.assert_not_called()
+                clear.assert_not_called()
+                toggle.invoke()
+                bindings["<Button-3>"](event)
+                self.assertEqual(str(menu.entrycget(0, "state")), "normal")
+                menu.invoke(0)
+                clear.assert_called_once_with()
+                append.assert_called_once_with(SECRET)
+                with patch.object(secret, "clipboard_append", side_effect=tk.TclError("offline clipboard busy")):
+                    menu.invoke(0)
+                self.assertEqual(self.frame.status_var.get(), "复制失败，请稍后重试")
+                self.assertNotIn(SECRET, self.frame.status_var.get())
+                clear.reset_mock()
+                append.reset_mock()
+                # Invoke a still-enabled menu command after hiding: its own guard must reject it.
+                toggle.invoke()
+                menu.invoke(0)
+                bindings["<<Copy>>"]()
+                self.assertEqual(bindings["<<Cut>>"](None), "break")
+                append.assert_not_called()
+                clear.assert_not_called()
+                bindings["<Button-3>"](event)
+                self.assertEqual(str(menu.entrycget(0, "state")), "disabled")
+                self.assertEqual(popup.call_count, 3)
+                self.assertEqual(release.call_count, 3)
+
+    def test_empty_secret_cannot_be_copied_even_in_plaintext_mode(self):
+        data = snapshot()
+        data.payments = [PaymentConfig("42", "wx-offline-test", "1", True, "")]
+        self.frame._miniapp_snapshot = data
+        self.frame._render_miniapp(data)
+        self.frame.miniapp_pay_tree.selection_set("0")
+        with patch.object(self.frame, "_place_child_window", side_effect=lambda w, *_: w.withdraw()):
+            self.frame._show_miniapp_payment()
+        widgets = self.frame._miniapp_windows[-1].winfo_children()[0].winfo_children()
+        secret = next(w for w in widgets if isinstance(w, ttk.Entry) and w.cget("show"))
+        next(w for w in widgets if isinstance(w, ttk.Checkbutton)).invoke()
+        menu = next(w for w in secret.winfo_children() if isinstance(w, tk.Menu))
+        with patch.object(secret, "clipboard_clear") as clear, patch.object(secret, "clipboard_append") as append:
+            menu.invoke(0)
+        clear.assert_not_called()
+        append.assert_not_called()
+
+    def test_both_tables_toggle_single_selection_without_changing_other_table(self):
+        self.frame._render_miniapp(snapshot())
+        for tree in (self.frame.miniapp_pay_tree, self.frame.miniapp_release_tree):
+            with self.subTest(tree=tree):
+                tree.insert("", "end", iid="1", values=("offline",))
+                event = SimpleNamespace(widget=tree, x=10, y=30)
+                self.assertTrue(tree.bind("<Button-1>"))
+                with patch.object(tree, "identify_region", return_value="cell"), patch.object(tree, "identify_row", return_value="0"):
+                    self.assertEqual(self.frame._miniapp_toggle_selection(event), "break")
+                    self.assertEqual(tree.selection(), ("0",))
+                    self.frame._miniapp_toggle_selection(event)
+                    self.assertEqual(tree.selection(), ())
+                    self.frame._miniapp_toggle_selection(event)
+                    tree.selection_set("1")
+                    self.frame._miniapp_toggle_selection(event)
+                    self.assertEqual(tree.selection(), ("0",))
+                with patch.object(tree, "identify_region", return_value="heading"):
+                    self.assertIsNone(self.frame._miniapp_toggle_selection(event))
+                    self.assertIsNone(self.frame._miniapp_open_row(event, lambda: self.fail("heading opened detail")))
+                tree.selection_remove(*tree.selection())
+        self.assertFalse(self.frame.miniapp_pay_tree.selection())
+        self.assertFalse(self.frame.miniapp_release_tree.selection())
+
+    def test_double_click_and_right_click_select_the_clicked_row_for_details(self):
+        self.frame._render_miniapp(snapshot())
+        for tree, menu in ((self.frame.miniapp_pay_tree, self.frame.miniapp_pay_menu),
+                           (self.frame.miniapp_release_tree, self.frame.miniapp_release_menu)):
+            event = SimpleNamespace(widget=tree, x=10, y=30, x_root=10, y_root=30)
+            with patch.object(tree, "identify_region", return_value="cell"), patch.object(tree, "identify_row", return_value="0"):
+                tree.selection_set("0")
+                self.frame._miniapp_toggle_selection(event)
+                self.assertFalse(tree.selection())
+                selected = []
+                self.assertEqual(self.frame._miniapp_open_row(event, lambda: selected.append(tree.selection())), "break")
+                self.assertEqual(selected, [("0",)])
+                tree.selection_remove("0")
+                with patch.object(menu, "tk_popup") as popup, patch.object(menu, "grab_release"):
+                    self.frame._miniapp_context_menu(event, tree, menu)
+                popup.assert_called_once_with(10, 30)
+                self.assertEqual(tree.selection(), ("0",))
+
+    def test_placeholder_does_not_open_configuration_details(self):
+        self.frame._render_miniapp(snapshot(True))
+        for tree in (self.frame.miniapp_pay_tree, self.frame.miniapp_release_tree):
+            event = SimpleNamespace(widget=tree, x=10, y=30)
+            with patch.object(tree, "identify_region", return_value="cell"), patch.object(tree, "identify_row", return_value="empty"):
+                self.frame._miniapp_toggle_selection(event)
+                self.frame._miniapp_open_row(event, lambda: self.fail("placeholder opened detail"))
+            self.assertFalse(tree.selection())
 
     def test_release_dialog_is_readonly_and_never_calls_publish(self):
         self.frame._miniapp_snapshot = data = snapshot()

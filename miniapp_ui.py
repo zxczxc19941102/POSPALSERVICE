@@ -1,6 +1,7 @@
 """Tk mini-app configuration tab; all network work stays in AsyncRunner."""
 from __future__ import annotations
 
+from collections.abc import Callable
 import tkinter as tk
 from tkinter import ttk
 
@@ -39,7 +40,7 @@ class MiniAppPanelMixin:
         self.miniapp_pay_menu = tk.Menu(self.miniapp_pay_tree, tearoff=False)
         self.miniapp_pay_menu.add_command(label="查看支付参数", command=self._show_miniapp_payment)
         self.miniapp_pay_tree.bind("<Button-3>", self._miniapp_payment_menu)
-        self.miniapp_pay_tree.bind("<Double-1>", lambda _e: self._show_miniapp_payment())
+        self.miniapp_pay_tree.bind("<Double-1>", lambda e: self._miniapp_open_row(e, self._show_miniapp_payment))
         ttk.Label(panel, text="仅查询；不会保存支付参数、同步配置、提交审核或发布版本。", foreground="#666666").grid(
             row=3, column=0, sticky="w", pady=(0, 6))
         releases = ttk.LabelFrame(panel, text="发布配置（右键查看明细和接口识别结果）", padding=5)
@@ -52,12 +53,12 @@ class MiniAppPanelMixin:
         self.miniapp_release_menu = tk.Menu(self.miniapp_release_tree, tearoff=False)
         self.miniapp_release_menu.add_command(label="查看发布明细", command=self._show_miniapp_release)
         self.miniapp_release_tree.bind("<Button-3>", self._miniapp_release_context_menu)
-        self.miniapp_release_tree.bind("<Double-1>", lambda _e: self._show_miniapp_release())
+        self.miniapp_release_tree.bind("<Double-1>", lambda e: self._miniapp_open_row(e, self._show_miniapp_release))
 
-    @staticmethod
-    def _miniapp_table(parent: ttk.Frame, columns: tuple, *, height: int) -> ttk.Treeview:
+    def _miniapp_table(self, parent: ttk.Frame, columns: tuple, *, height: int) -> ttk.Treeview:
         """Independent horizontal/vertical scrollbars for each configuration list."""
-        tree = ttk.Treeview(parent, columns=tuple(c[0] for c in columns), show="headings", height=height)
+        tree = ttk.Treeview(parent, columns=tuple(c[0] for c in columns), show="headings", height=height, selectmode="browse")
+        tree.bind("<Button-1>", self._miniapp_toggle_selection)
         for key, title, width in columns:
             tree.heading(key, text=title)
             tree.column(key, width=width, minwidth=70, stretch=True, anchor="w")
@@ -70,6 +71,36 @@ class MiniAppPanelMixin:
         parent.rowconfigure(0, weight=1)
         parent.columnconfigure(0, weight=1)
         return tree
+
+    @staticmethod
+    def _miniapp_toggle_selection(event: tk.Event) -> str | None:
+        """Toggle a clicked row without interfering with headings or column resizing."""
+        tree = event.widget
+        if tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+            return None
+        row = tree.identify_row(event.y)
+        if row and row != "empty":
+            tree.focus_set()
+            tree.focus(row)
+            if row in tree.selection():
+                tree.selection_remove(row)
+            else:
+                tree.selection_set(row)
+        # Suppress the class binding, which would immediately select it again.
+        return "break"
+
+    @staticmethod
+    def _miniapp_open_row(event: tk.Event, show_detail: Callable[[], None]) -> str | None:
+        """Double-click opens the clicked row even if the first click deselected it."""
+        tree = event.widget
+        if tree.identify_region(event.x, event.y) not in ("cell", "tree"):
+            return None
+        row = tree.identify_row(event.y)
+        if row and row != "empty":
+            tree.selection_set(row)
+            tree.focus(row)
+            show_detail()
+        return "break"
 
     def _sync_miniapp_button(self) -> None:
         if hasattr(self, "miniapp_fetch_btn"):
@@ -198,9 +229,35 @@ class MiniAppPanelMixin:
         secret.configure(state="readonly")
         secret.grid(row=3, column=1, sticky="ew")
         revealed = tk.BooleanVar(master=window, value=False)
+
+        def copy_secret(_event: tk.Event | None = None) -> str:
+            """Recheck visibility at execution time, not only when opening the menu."""
+            if revealed.get() and not secret.cget("show") and config.app_secret:
+                try:
+                    secret.clipboard_clear()
+                    secret.clipboard_append(config.app_secret)
+                except tk.TclError:
+                    self._set_status("复制失败，请稍后重试", error=True)
+            return "break"
+
+        copy_menu = tk.Menu(secret, tearoff=False)
+        copy_menu.add_command(label="复制密钥", command=copy_secret)
+
+        def show_copy_menu(event: tk.Event) -> str:
+            enabled = revealed.get() and not secret.cget("show") and bool(config.app_secret)
+            copy_menu.entryconfigure(0, state="normal" if enabled else "disabled")
+            try:
+                copy_menu.tk_popup(event.x_root, event.y_root)
+            finally:
+                copy_menu.grab_release()
+            return "break"
+
+        secret.bind("<Button-3>", show_copy_menu)
+        secret.bind("<<Copy>>", copy_secret)
+        secret.bind("<<Cut>>", lambda _event: "break")
         ttk.Checkbutton(body, text="显示密钥（仅本次窗口）", variable=revealed,
                         command=lambda: secret.configure(show="" if revealed.get() else "●")).grid(row=4, column=1, sticky="w", pady=8)
-        ttk.Label(body, text="不保存、不上传密钥；关闭或切换账号后清除本窗口。", foreground="#666666").grid(row=5, column=0, columnspan=2, sticky="w", pady=8)
+        ttk.Label(body, text="不写入配置或日志；复制后请妥善保管剪贴板。", foreground="#666666").grid(row=5, column=0, columnspan=2, sticky="w", pady=8)
         self._place_child_window(window, 620, 300)
 
     def _show_miniapp_release(self) -> None:
