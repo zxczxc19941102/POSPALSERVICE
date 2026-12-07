@@ -710,6 +710,68 @@ class ParseError(PospalError):
 # 网络层：PospalClient
 # ============================================================
 
+ACCOUNT_PROFILE_FIELDS = (
+    ("bound_mobile", "绑定手机"), ("bound_email", "绑定邮箱"),
+    ("store_name", "店铺名称"), ("contact_phone", "联系电话"),
+    ("profile_industry", "所属行业"), ("contact_address", "联系地址"),
+)
+
+
+class AccountProfileParser(HTMLParser):
+    """Read the observed Settings/Info label/span pairs, excluding hints and actions."""
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.values: dict[str, str] = {}
+        self._labels = {label: key for key, label in ACCOUNT_PROFILE_FIELDS}
+        self._stack: list[str] = []
+        self._rows: list[dict] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        # Void elements must not distort nesting around the hidden field inputs.
+        if tag in {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}:
+            return
+        if tag == "li":
+            self._rows.append({"depth": len(self._stack), "label": [], "value": []})
+        self._stack.append(tag)
+
+    def handle_data(self, data: str) -> None:
+        if not self._rows:
+            return
+        row = self._rows[-1]
+        path = self._stack[row["depth"] + 1:]
+        if any(tag in {"script", "style", "i", "button"} for tag in path):
+            return
+        if "h1" in path:
+            row["label"].append(data)
+        elif "span" in path:
+            row["value"].append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        for index in range(len(self._stack) - 1, -1, -1):
+            if self._stack[index] != tag:
+                continue
+            while self._rows and self._rows[-1]["depth"] >= index:
+                row = self._rows.pop()
+                label = "".join(row["label"]).strip().rstrip("：:")
+                key = self._labels.get(label)
+                if key:
+                    # Keep account/telephone values as text, including leading zeros
+                    # and masking returned by the backend; never infer binding state.
+                    value = " ".join("".join(row["value"]).split())
+                    self.values[key] = value
+            del self._stack[index:]
+            break
+
+
+def parse_account_profile(html: str) -> dict[str, str]:
+    """Return empty strings for unavailable fields, not a guessed 'unbound' state."""
+    parser = AccountProfileParser()
+    parser.feed(html)
+    parser.close()
+    return {key: parser.values.get(key, "") for key, _label in ACCOUNT_PROFILE_FIELDS}
+
+
 class ProductSummaryTextParser(HTMLParser):
     """Read only visible text from the backend's small summaryView HTML fragment."""
 
@@ -903,6 +965,7 @@ class PospalClient:
         if not info["account_address"] and info["area_id"].isdigit():
             info["account_address"] = "https://beta%s.pospal.cn" % info["area_id"]
         info["services"] = parse_services(html)
+        info.update(parse_account_profile(html))
         if not info["username"] or not info["register_date"]:
             raise ParseError("账号信息解析失败，页面结构可能已变更",
                              partial=info, snippet=html[:4000])
@@ -1957,8 +2020,37 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
         self.config_link.pack(side="left")
         self.config_link.bind("<Button-1>", lambda e: self._open_config())
 
+        # Keep service status and the new read-only profile side by side.
+        self.account_details = details = ttk.Frame(acct)
+        details.pack(fill="both", expand=True, padx=10, pady=(4, 10))
+        details.columnconfigure(0, weight=1, uniform="account")
+        details.columnconfigure(1, weight=1, uniform="account")
+        details.rowconfigure(0, weight=1)
+        services = ttk.Frame(details)
+        services.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
+        services.rowconfigure(0, weight=1)
+        services.columnconfigure(0, weight=1)
+        self.profile_frame = profile = ttk.LabelFrame(details, text="基本资料 · 只读", padding=(10, 6))
+        profile.grid(row=0, column=1, sticky="nsew")
+        profile.columnconfigure(1, weight=1)
+        self.profile_vars = {}
+        self.profile_labels = {}
+        self.profile_menu = tk.Menu(profile, tearoff=False)
+        self.profile_menu.add_command(label="复制", command=self._copy_profile_value)
+        self._profile_copy_key = ""
+        for row, (key, label) in enumerate(ACCOUNT_PROFILE_FIELDS):
+            var = tk.StringVar(master=self, value="-")
+            self.profile_vars[key] = var
+            ttk.Label(profile, text=label + "：", foreground="#687385", anchor="e").grid(
+                row=row, column=0, sticky="ne", padx=(0, 10), pady=3)
+            value = ttk.Label(profile, textvariable=var, foreground="#24364b", anchor="w", justify="left")
+            value.grid(row=row, column=1, sticky="ew", pady=3)
+            value.bind("<Configure>", lambda e, widget=value: widget.configure(wraplength=max(40, e.width)))
+            value.bind("<Button-3>", lambda e, field=key: self._show_profile_menu(e, field))
+            self.profile_labels[key] = value
+
         # 13 项服务状态表
-        self.tree = ttk.Treeview(acct, columns=("service", "status"),
+        self.tree = ttk.Treeview(services, columns=("service", "status"),
                                  show="headings", height=8)
         self.tree.heading("service", text="服务")
         self.tree.heading("status", text="状态")
@@ -1966,11 +2058,10 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
         self.tree.column("status", width=430, anchor="w")
         self.tree.tag_configure("off", foreground="#c62828")     # 未开通红色
         self.tree.tag_configure("unknown", foreground="#9e9e9e")
-        vsb = ttk.Scrollbar(acct, orient="vertical", command=self.tree.yview)
+        vsb = ttk.Scrollbar(services, orient="vertical", command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
-        self.tree.pack(side="left", fill="both", expand=True,
-                       padx=(10, 0), pady=(4, 10))
-        vsb.pack(side="left", fill="y", padx=(0, 10), pady=(4, 10))
+        self.tree.grid(row=0, column=0, sticky="nsew")
+        vsb.grid(row=0, column=1, sticky="ns")
 
         # 原始片段（仅解析失败时显示）
         self.raw_text = tk.Text(self, height=6, wrap="word", state="disabled",
@@ -2866,6 +2957,9 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
             self.date_var.set("-")
             self.number_var.set("-")
             self.industry_var.set("请先登录")
+            for var in self.profile_vars.values():
+                var.set("-")
+            self._profile_copy_key = ""
             for item in self.tree.get_children():
                 self.tree.delete(item)
             if self.cfg_frame.winfo_manager():
@@ -2875,7 +2969,7 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
             # 登录成功后才展示配置文件绝对路径（位于服务表格上方）
             if not self.cfg_frame.winfo_manager():
                 self.cfg_frame.pack(fill="x", padx=10, pady=(0, 6),
-                                    before=self.tree)
+                                    before=self.account_details)
 
     def _on_logged_in(self, info, snippet="", message="", error=False):
         self._global_stopped = False
@@ -3084,8 +3178,33 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
         self._finish_refresh()
         self._set_status("刷新失败：%s（当前显示仍为上次数据）" % exc, error=True)
 
+    def _show_profile_menu(self, event: tk.Event, key: str) -> None:
+        """Offer copying only an existing value belonging to the logged-in account."""
+        self._profile_copy_key = key
+        value = self.profile_vars[key].get()
+        enabled = self._logged_in and value not in {"", "-", "未读取"}
+        self.profile_menu.entryconfigure(0, label="复制" + dict(ACCOUNT_PROFILE_FIELDS)[key],
+                                         state="normal" if enabled else "disabled")
+        try:
+            self.profile_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self.profile_menu.grab_release()
+
+    def _copy_profile_value(self) -> None:
+        """Use current state rather than retaining a previous account's popup value."""
+        var = self.profile_vars.get(self._profile_copy_key)
+        if not self._logged_in or var is None or var.get() in {"", "-", "未读取"}:
+            return
+        try:
+            self.clipboard_clear()
+            self.clipboard_append(var.get())
+        except tk.TclError:
+            self._set_status("复制失败，请稍后重试", error=True)
+
     def refresh(self, info, snippet=""):
         self.info = info
+        for key, var in self.profile_vars.items():
+            var.set(str(info.get(key) or "未读取") if self._logged_in else "-")
         self.user_var.set(info.get("username") or "-")
         self.date_var.set(info.get("register_date") or "-")
         self.number_var.set(info.get("account_address") or "-")
