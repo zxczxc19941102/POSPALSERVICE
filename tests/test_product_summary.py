@@ -141,7 +141,7 @@ class ProductSummaryHiddenTkTests(unittest.TestCase):
         self.assertIn("读取中", self.frame.product_total_var.get())
         self.complete()
         self.assertIn("10565", self.frame.product_total_var.get())
-        self.assertIn("10565", self.frame.catalog_pane.tab(self.frame.product_panel, "text"))
+        self.assertEqual("商品资料", self.frame.catalog_pane.tab(self.frame.product_panel, "text"))
         self.assertEqual(self.frame._products, [])
         self.assertEqual(self.frame.product_tree.get_children(), ())
         self.client.get_products.assert_not_called()
@@ -214,7 +214,7 @@ class ProductSummaryHiddenTkTests(unittest.TestCase):
         self.assertNotIn(poll_id, self.app.tk.call("after", "info"))
 
     def test_catalog_tabs_and_scrollbars_remain_independent(self) -> None:
-        self.assertEqual(len(self.frame.catalog_pane.tabs()), 4)
+        self.assertEqual(len(self.frame.catalog_pane.tabs()), 5)
         self.assertIsInstance(self.frame.catalog_pane, main.ttk.Notebook)
         commands = [tree.cget("yscrollcommand") for tree in
                     (self.frame.product_tree, self.frame.customer_tree, self.frame.promotion_tree)]

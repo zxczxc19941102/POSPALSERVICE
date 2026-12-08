@@ -27,6 +27,7 @@ from urllib.parse import urlsplit
 
 from miniapp import MiniAppReader, MiniAppReadError, MiniAppSnapshot
 from miniapp_ui import MiniAppPanelMixin
+from backend_ui import BackendPanelMixin
 
 # ============================================================
 # 行业枚举（服务端前端硬编码固定中文值，原样内置，不请求其他接口）1
@@ -1926,7 +1927,7 @@ class LoginBar(ttk.Frame):
 # GUI：主界面
 # ============================================================
 
-class MainFrame(MiniAppPanelMixin, ttk.Frame):
+class MainFrame(BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
     def __init__(self, app):
         super().__init__(app)
         self.app = app
@@ -1974,7 +1975,7 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
         # 顶栏：左侧标题 + 右侧登录区
         top = ttk.Frame(self)
         top.pack(fill="x", padx=12, pady=(10, 2))
-        ttk.Label(top, text="银豹后台 · 行业切换工具",
+        ttk.Label(top, text="银豹后台软件版",
                   font=(family, 12, "bold")).pack(side="left", anchor="w")
         self.login_bar = LoginBar(top, self.app,
                                   on_logged_in=self._on_logged_in,
@@ -2030,7 +2031,7 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
         services.grid(row=0, column=0, sticky="nsew", padx=(0, 10))
         services.rowconfigure(0, weight=1)
         services.columnconfigure(0, weight=1)
-        self.profile_frame = profile = ttk.LabelFrame(details, text="基本资料 · 只读", padding=(10, 6))
+        self.profile_frame = profile = ttk.LabelFrame(details, text="基本资料", padding=(10, 6))
         profile.grid(row=0, column=1, sticky="nsew")
         profile.columnconfigure(1, weight=1)
         self.profile_vars = {}
@@ -2048,6 +2049,9 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
             value.bind("<Configure>", lambda e, widget=value: widget.configure(wraplength=max(40, e.width)))
             value.bind("<Button-3>", lambda e, field=key: self._show_profile_menu(e, field))
             self.profile_labels[key] = value
+            ttk.Button(profile, text="编辑", width=5,
+                       command=lambda field=key: self._open_profile_editor(field)).grid(
+                           row=row, column=2, padx=(8, 0), pady=2)
 
         # 13 项服务状态表
         self.tree = ttk.Treeview(services, columns=("service", "status"),
@@ -2124,6 +2128,7 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
         self._build_customer_panel()
         self._build_promotion_panel()
         self._build_miniapp_panel()
+        self._build_backend_panel()
 
         self.status_var = tk.StringVar(value="就绪")
         tk.Label(self, textvariable=self.status_var, relief="sunken",
@@ -2671,7 +2676,7 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
     def _show_product_total(self, total: int) -> None:
         self._product_total = total
         self.product_total_var.set("后台共 %d 种商品" % total)
-        self.catalog_pane.tab(self.product_panel, text="商品资料（%d 种）" % total)
+        self.catalog_pane.tab(self.product_panel, text="商品资料")
 
     def _show_product_metrics(self, note: str = "") -> None:
         """Keep quantities and money strings exactly as returned by the summary."""
@@ -2721,6 +2726,7 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
         self._product_search_after = self.after(150, self._render_products)
 
     def _clear_catalog_data(self) -> None:
+        self._clear_backend_data()
         """????????????????????"""
         self._clear_miniapp_data()
         self._cancel_product_render()
@@ -2918,6 +2924,8 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
         self._promotion_token = None
         self._miniapp_token = None
         self._miniapp_busy = False
+        write_pending = self._profile_token is not None
+        self._stop_backend_work()
         self._busy = False
         self._exit_edit()
         self.save_btn.config(text="保存")
@@ -2942,7 +2950,8 @@ class MainFrame(MiniAppPanelMixin, ttk.Frame):
             pending.extend(widget.winfo_children())
             if widget is not self.trial_btn and isinstance(widget, (ttk.Button, tk.Button, ttk.Checkbutton, tk.Checkbutton)):
                 widget.configure(state="normal")
-        self._set_status("已停止当前全部任务；其他按钮保持启用，试用按钮按后台资格显示")
+        self._set_status("已停止当前全部任务；其他按钮保持启用，试用按钮按后台资格显示" +
+                         ("；已提交的保存可能已生效，请刷新核对" if write_pending else ""))
 
     def _set_locked(self, locked):
         """未登录锁定主界面：行业不可编辑、账号区显示占位、隐藏配置行"""
@@ -3385,7 +3394,7 @@ class App(tk.Tk):
         super().__init__()
         if silent_smoke:
             self.withdraw()  # 在任何事件循环之前隐藏；仅供独立打包自检使用。
-        self.title("银豹后台 · 行业切换工具")
+        self.title("银豹后台软件版")
         self.geometry("900x900")
         self.minsize(760, 720)
 
@@ -3537,7 +3546,9 @@ def run_silent_self_test(report_path: str) -> int:
         complete()
         report["PASS_fast_product_total"] = frame._product_total == 12345 and not frame._products
         report["PASS_product_metrics"] = frame.product_metrics_var.get() == "库存总量：100.50，总进价：120.00，总售价：300.00"
-        report["PASS_catalog_tabs"] = len(frame.catalog_pane.tabs()) == 4
+        report["PASS_catalog_tabs"] = len(frame.catalog_pane.tabs()) == 5
+        report["PASS_backend_panels"] = len(frame._management_widgets) == 4
+        report["PASS_product_tab_plain"] = frame.catalog_pane.tab(frame.product_panel, "text") == "商品资料"
         report["PASS_miniapp_panel"] = hasattr(frame, "miniapp_pay_tree") and hasattr(frame, "miniapp_release_tree")
         report["PASS_hidden_window"] = not bool(app.winfo_ismapped())
         report["PASS_promotion_panel"] = hasattr(frame, "promotion_tree") and str(frame.promotion_fetch_btn.cget("state")) == "normal"

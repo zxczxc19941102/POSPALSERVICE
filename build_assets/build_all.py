@@ -22,7 +22,7 @@ import psutil
 HERE = os.path.dirname(os.path.abspath(__file__))
 PROJECT = os.path.dirname(HERE)
 SIGN_DIR = os.path.join(HERE, "sign")
-APP_NAME = "银豹行业切换工具"
+APP_NAME = "银豹后台软件版"
 ICON = os.path.join(HERE, "app.ico")
 VERSION_FILE = os.path.join(HERE, "version_info.txt")
 UPX_DIR = r"D:\TOOLS"
@@ -155,12 +155,12 @@ def sign(exe, thumb):
         return False
     for ts in TS_SERVERS:
         r = run([st, "sign", "/sha1", thumb, "/fd", "SHA256", "/tr", ts, "/td", "SHA256",
-                 "/a", "/d", "银豹后台 · 行业切换工具", exe])
+                 "/a", "/d", "银豹后台软件版", exe])
         if r.returncode == 0:
             print("[sign] OK（时间戳 %s）" % ts)
             return True
     r = run([st, "sign", "/sha1", thumb, "/fd", "SHA256", "/a",
-             "/d", "银豹后台 · 行业切换工具", exe])
+             "/d", "银豹后台软件版", exe])
     print("[sign] 时间戳失败，改为无时间戳签名 exit=%d" % r.returncode)
     return r.returncode == 0
 
@@ -220,6 +220,8 @@ def candidate_resource(tenths: int, filename: str) -> str:
                   lambda m: f"{m[1]}=({major}, {minor}, 0, 0)", text)
     text = re.sub(r"StringStruct\('(FileVersion|ProductVersion)', '[^']*'\)",
                   lambda m: f"StringStruct('{m[1]}', '{major}.{minor}.0.0')", text)
+    text = re.sub(r"StringStruct\('(ProductName|FileDescription)', '[^']*'\)",
+                  lambda m: f"StringStruct('{m[1]}', '{APP_NAME}')", text)
     return re.sub(r"StringStruct\('OriginalFilename', '[^']*'\)",
                   lambda _: f"StringStruct('OriginalFilename', '{filename}')", text)
 
@@ -269,7 +271,7 @@ def main() -> int:
     print("[tests] " + "\n".join((result.stderr or "").splitlines()[-4:]))
     tenths = current_tenths() + 1
     version = version_text(tenths)
-    name = APP_NAME + "_V" + version
+    name = APP_NAME + "V" + version
     source = Path(PROJECT) / "main.py"
     source_hash = hashlib.sha256(source.read_bytes()).hexdigest()
     resource = candidate_resource(tenths, name + ".exe")
