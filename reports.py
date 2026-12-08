@@ -468,4 +468,3 @@ class ReportReader:
                     ("口味编码", item.get("attributeCode")), ("最少售卖数量", item.get("minSellQuantity")),
                     ("排序值", item.get("sortValue"))]})
         return sections
-
