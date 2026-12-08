@@ -48,7 +48,7 @@ python -m venv .venv
 打包前检查 `build_assets/build_all.py` 中 UPX、签名工具路径是否适合本机。
 唯一正式打包入口会执行测试、签名验证、源码一致性检查和隐藏离线自检，不允许跳过门禁。
 `release_version.json` 记录最后一次成功版本，成功后递增 0.1（V1.9 → V2.0）；失败不占版本。
-安装包统一命名为 `银豹后台软件版V版本号.exe`；EXE 和自动生成报告不提交源码仓库，通过 GitHub Releases 发布。历史 Release 重命名保留原二进制、标签和摘要。
+安装包统一命名为 `银豹后台软件版V版本号.exe`；EXE 和自动生成报告不提交源码仓库，通过 GitHub Releases 发布。历史 Release 重命名保留原二进制、标签和摘要。GitHub 会过滤附件文件名中的中文，发布标题和附件显示名使用中文全名，下载文件名采用 `pospal_desktop_V版本号.exe`。
 自签名证书不等于公众信任，其他电脑仍可能出现 SmartScreen 提示。
 
 ## 文件与隐私
