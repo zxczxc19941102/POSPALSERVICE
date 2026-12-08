@@ -28,6 +28,8 @@ from urllib.parse import urlsplit
 from miniapp import MiniAppReader, MiniAppReadError, MiniAppSnapshot
 from miniapp_ui import MiniAppPanelMixin
 from backend_ui import BackendPanelMixin
+from reports_ui import ReportsPanelMixin
+from reports import SPECS, ReportReader
 
 # ============================================================
 # 行业枚举（服务端前端硬编码固定中文值，原样内置，不请求其他接口）1
@@ -1927,7 +1929,7 @@ class LoginBar(ttk.Frame):
 # GUI：主界面
 # ============================================================
 
-class MainFrame(BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
+class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
     def __init__(self, app):
         super().__init__(app)
         self.app = app
@@ -2009,7 +2011,10 @@ class MainFrame(BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
         self.stop_all_btn = ttk.Button(
             grid, text="\u505c\u6b62\u5168\u90e8", style="Danger.TButton",
             command=self._stop_all_operations)
-        self.stop_all_btn.grid(row=0, column=2, rowspan=3, padx=(16, 4), sticky="e")
+        self.stop_all_btn.grid(row=0, column=2, rowspan=2, padx=(16, 4), sticky="e")
+        self.account_toggle_btn = ttk.Button(grid, text="收起资料", width=10,
+                                             command=self._toggle_account_details)
+        self.account_toggle_btn.grid(row=2, column=2, padx=(16, 4), sticky="e")
         ttk.Style(self).configure("Danger.TButton", foreground="#b71c1c")
 
         # ?????????????????????????????
@@ -2129,6 +2134,7 @@ class MainFrame(BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
         self._build_promotion_panel()
         self._build_miniapp_panel()
         self._build_backend_panel()
+        self._build_reports_panel()
 
         self.status_var = tk.StringVar(value="就绪")
         tk.Label(self, textvariable=self.status_var, relief="sunken",
@@ -2449,7 +2455,7 @@ class MainFrame(BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
         window.lift()
         window.focus_force()
 
-    def _open_detail_sections(self, title: str, view: dict[str, object]) -> None:
+    def _open_detail_sections(self, title: str, view: dict[str, object]) -> tk.Toplevel:
         """Render server-backed fields as readable cards instead of raw JSON."""
         window = tk.Toplevel(self)
         window.title(title)
@@ -2481,6 +2487,7 @@ class MainFrame(BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
                 ttk.Label(card, text=str(label) + "：", width=14, anchor="e").grid(row=row_index, column=col, sticky="e", padx=(2, 6), pady=3)
                 ttk.Label(card, text=_detail_text(value), anchor="w", justify="left", wraplength=300).grid(row=row_index, column=col + 1, sticky="ew", padx=(0, 14), pady=3)
         ttk.Button(body, text="关闭", command=window.destroy).pack(anchor="e", pady=(0, 4))
+        return window
 
 
     def _show_promotion_menu(self, event) -> None:
@@ -2727,6 +2734,7 @@ class MainFrame(BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
 
     def _clear_catalog_data(self) -> None:
         self._clear_backend_data()
+        self._clear_reports_data()
         """????????????????????"""
         self._clear_miniapp_data()
         self._cancel_product_render()
@@ -2926,6 +2934,7 @@ class MainFrame(BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
         self._miniapp_busy = False
         write_pending = self._profile_token is not None
         self._stop_backend_work()
+        self._stop_reports_work()
         self._busy = False
         self._exit_edit()
         self.save_btn.config(text="保存")
@@ -3395,8 +3404,8 @@ class App(tk.Tk):
         if silent_smoke:
             self.withdraw()  # 在任何事件循环之前隐藏；仅供独立打包自检使用。
         self.title("银豹后台软件版")
-        self.geometry("900x900")
-        self.minsize(760, 720)
+        self.geometry("1120x940")
+        self.minsize(960, 800)
 
         # 微软雅黑 10pt（缺失时回退默认字体）
         available = set(tkfont.families(self))
@@ -3546,7 +3555,9 @@ def run_silent_self_test(report_path: str) -> int:
         complete()
         report["PASS_fast_product_total"] = frame._product_total == 12345 and not frame._products
         report["PASS_product_metrics"] = frame.product_metrics_var.get() == "库存总量：100.50，总进价：120.00，总售价：300.00"
-        report["PASS_catalog_tabs"] = len(frame.catalog_pane.tabs()) == 5
+        report["PASS_catalog_tabs"] = len(frame.catalog_pane.tabs()) == 6
+        report["PASS_report_panels"] = len(frame._report_widgets) == 9
+        report["PASS_report_read_allowlist"] = all(s.content in ReportReader.ALLOWED for s in SPECS.values())
         report["PASS_backend_panels"] = len(frame._management_widgets) == 4
         report["PASS_product_tab_plain"] = frame.catalog_pane.tab(frame.product_panel, "text") == "商品资料"
         report["PASS_miniapp_panel"] = hasattr(frame, "miniapp_pay_tree") and hasattr(frame, "miniapp_release_tree")
@@ -3585,8 +3596,29 @@ def run_silent_self_test(report_path: str) -> int:
     return 0 if report["RESULT"] == "PASS" else 1
 
 
+
+def _prepare_silent_input() -> None:
+    """Prevent injected IME status windows in the dedicated no-input smoke process.
+
+    This is never called for normal app startup or against another process/thread.
+    ImmDisableIME must run before the first top-level window is created.
+    """
+    if sys.platform != "win32":
+        return
+    import ctypes
+    from ctypes import wintypes
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.GetCurrentThreadId.restype = wintypes.DWORD
+    imm = ctypes.WinDLL("imm32", use_last_error=True)
+    imm.ImmDisableIME.argtypes = [wintypes.DWORD]
+    imm.ImmDisableIME.restype = wintypes.BOOL
+    if not imm.ImmDisableIME(kernel.GetCurrentThreadId()):
+        raise RuntimeError("无法隔离自检线程输入法，保持发布门禁失败")
+
+
 def main():
     if len(sys.argv) == 3 and sys.argv[1] == "--silent-smoke":
+        _prepare_silent_input()
         raise SystemExit(run_silent_self_test(sys.argv[2]))
     App().mainloop()
 

@@ -23,6 +23,7 @@ def run_silent(exe: str, timeout: float = 60) -> dict:
     callback_type = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
     user.EnumWindows.argtypes = [callback_type, w.LPARAM]
     user.IsWindowVisible.argtypes = [w.HWND]
+    user.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
     user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
     process = None
     known: dict[int, psutil.Process] = {}
@@ -46,6 +47,7 @@ def run_silent(exe: str, timeout: float = 60) -> dict:
         startup.wShowWindow = subprocess.SW_HIDE
         flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
         visible = False
+        visible_classes: set[str] = set()
         started = time.monotonic()
         try:
             process = subprocess.Popen([str(target), "--silent-smoke", str(result_file)],
@@ -67,6 +69,10 @@ def run_silent(exe: str, timeout: float = 60) -> dict:
                     user.GetWindowThreadProcessId(hwnd, c.byref(pid))
                     if pid.value in known and user.IsWindowVisible(hwnd):
                         visible = True
+                        class_name = c.create_unicode_buffer(256)
+                        user.GetClassNameW(hwnd, class_name, len(class_name))
+                        # Class only: titles may contain private account or store information.
+                        visible_classes.add(class_name.value)
                     return True
 
                 user.EnumWindows(inspect, 0)
@@ -80,6 +86,7 @@ def run_silent(exe: str, timeout: float = 60) -> dict:
             report["exit_code"] = process.returncode
             report["PASS_exit_zero"] = process.returncode == 0
             report["PASS_no_visible_windows"] = not visible
+            report["visible_window_classes"] = sorted(visible_classes)
             _gone, alive = psutil.wait_procs(list(known.values()), timeout=3)
             report["PASS_no_residual_process"] = not alive
             report["failed_checks"] = [name for name, value in report.items()
