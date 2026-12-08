@@ -121,8 +121,12 @@ class PermissionDocument:
             parent = None
         return self.by_id(parent) if parent else None
 
+    def category_editable(self, category: str) -> bool:
+        """The shop login gate freezes descendants without clearing stored grants."""
+        return not self.locked and (category != "myShop" or active(self.settings.get("allowMyShopLoginAuth", "0")))
+
     def editable(self, option: PermissionOption) -> bool:
-        return not (self.locked or option.disabled)
+        return self.category_editable(option.category) and not option.disabled
 
     def set_option(self, key: str, checked: bool) -> list[str]:
         """Apply prerequisites, shared menu links and exclusive modes atomically."""
@@ -185,7 +189,7 @@ class PermissionDocument:
                 notes.extend(self.set_option(option.key, checked))
         disabled = len({o.key for o in leaves if not self.editable(o)})
         if disabled:
-            notes.append(f"跳过 {disabled} 项后台禁止编辑的权限")
+            notes.append(f"跳过 {disabled} 项禁止编辑的权限（后台锁定或登录开关关闭）")
         return list(dict.fromkeys(notes))
 
     def changes(self) -> list[str]:
@@ -218,7 +222,8 @@ class PermissionDocument:
                 raise PermissionError(f"{self.by_id(first).label}与{self.by_id(second).label}不能同时勾选")
         changed = self.selected != self._initial["selected"]
         for option in self.options:
-            if self.selected.get(option.key) != self._initial["selected"].get(option.key) and not self.editable(option):
+            if self.selected.get(option.key) != self._initial["selected"].get(option.key) and (self.locked or option.disabled):
+                # Pending edits made before closing the login gate remain saveable.
                 raise PermissionError("后台禁止编辑的权限不能修改")
             parent = self._parent(option)
             if changed and self.selected.get(option.key) and parent and not self.selected.get(parent.key):

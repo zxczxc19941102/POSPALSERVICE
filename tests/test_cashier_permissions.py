@@ -417,4 +417,59 @@ class PermissionProgressRegressionTests(unittest.TestCase):
         self.assertEqual(sum(c.args[0] == '/Cashier/SaveCashier' for c in s._post.call_args_list), 1)
 
 
+class MyShopLoginGateTests(unittest.TestCase):
+    def test_disable_freezes_individual_and_global_changes_without_clearing(self):
+        d = document(); d.settings['allowMyShopLoginAuth'] = '0'
+        original = d.selected.copy()
+        shop = [o for o in d.options if o.category == 'myShop']
+        for option in shop:
+            self.assertFalse(d.editable(option))
+            d.set_option(option.key, not original[option.key])
+        self.assertEqual(d.selected, original)
+        for checked in (False, True):
+            d.select_all(d.options, checked)
+            for option in shop:
+                self.assertEqual(d.selected[option.key], original[option.key])
+        self.assertTrue(any(d.editable(o) for o in d.options if o.category == 'client'))
+
+    def test_enable_restores_only_permitted_controls_and_preserves_shop_selection(self):
+        d = document(); shop = [o for o in d.options if o.category == 'myShop']
+        original = d.selected.copy()
+        for value in ('0', '1', '0', '1'):
+            d.settings['allowMyShopLoginAuth'] = value
+            for option in shop:
+                self.assertEqual(d.editable(option), value == '1')
+        self.assertEqual(d.selected, original)
+        from dataclasses import replace
+        restricted = replace(shop[0], disabled=True)
+        self.assertFalse(d.editable(restricted))
+        d.locked = True
+        self.assertFalse(d.category_editable('myShop'))
+        self.assertFalse(any(d.editable(o) for o in shop))
+
+    def test_reloaded_disabled_shop_stays_frozen_until_enabled(self):
+        raw = raw_employee(); raw['allowMyShopLoginAuth'] = 0
+        d = document(raw)
+        self.assertFalse(d.category_editable('myShop'))
+        raw['allowMyShopLoginAuth'] = 1
+        d = document(raw)
+        self.assertTrue(d.category_editable('myShop'))
+
+    def test_save_closing_shop_gate_preserves_grants_and_pending_valid_edits(self):
+        s = service(); d = deepcopy(s.document)
+        option = next(o for o in d.options if o.category == 'myShop')
+        d.set_option(option.key, not d.selected[option.key])
+        pending = d.selected[option.key]
+        d.settings['allowMyShopLoginAuth'] = '0'
+        payload, edited = s.build_payload(d.snapshot())
+        self.assertEqual(payload['allowMyShopLoginAuth'], 0)
+        self.assertEqual(edited.selected[option.key], pending)
+        from cashier_permissions import permission_states
+        self.assertEqual(permission_states(edited.options, payload), edited.selected)
+        d = deepcopy(s.document); d.settings['allowMyShopLoginAuth'] = '0'
+        payload, _ = s.build_payload(d.snapshot())
+        for key in ('cashierAuths', 'myShopCommonAuths', 'cashierWebAuths'):
+            self.assertEqual(payload[key], s._raw[key])
+
+
 if __name__ == '__main__':unittest.main()

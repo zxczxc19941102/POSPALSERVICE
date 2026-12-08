@@ -4,7 +4,7 @@ from copy import deepcopy
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Any
-from cashier_permissions import CashierPermissionService, PermissionDocument, PermissionError, RANGE_LABELS
+from cashier_permissions import CashierPermissionService, PermissionDocument, PermissionError, PermissionOption, RANGE_LABELS
 
 
 class PermissionWindow:
@@ -18,6 +18,8 @@ class PermissionWindow:
         self._render_job = None
         self._save_token = None
         self._frozen_controls: dict[tk.Widget, str] = {}
+        self._permission_controls: list[tuple[ttk.Checkbutton, PermissionOption]] = []
+        self._group_controls: list[tuple[ttk.Button, list[PermissionOption]]] = []
         self.children: list[tk.Toplevel] = []
         self.vars: dict[str, tk.BooleanVar] = {}
         self.param_vars: dict[str, tk.StringVar] = {}
@@ -166,6 +168,22 @@ class PermissionWindow:
         for button in (self.all_btn, self.none_btn, self.global_all_btn, self.global_none_btn, self.reset_btn):
             button.configure(state="disabled" if state or locked else "normal")
         self.save_btn.configure(state="disabled" if state or not self.doc or self.doc.locked or self.service.uncertain else "normal")
+        self._sync_permission_controls()
+
+    def _sync_permission_controls(self) -> None:
+        """Apply login/role gates in-place, also to newly rendered batches."""
+        if not self.doc:
+            return
+        for widget, option in self._permission_controls:
+            if widget.winfo_exists():
+                widget.configure(state="disabled" if self.busy or not self.doc.editable(option) else "normal")
+        for widget, options in self._group_controls:
+            if widget.winfo_exists():
+                enabled = not self.busy and any(self.doc.editable(option) for option in options)
+                widget.configure(state="normal" if enabled else "disabled")
+        enabled = not self.busy and self.doc.category_editable(self.category)
+        for widget in (self.all_btn, self.none_btn):
+            widget.configure(state="normal" if enabled else "disabled")
 
     def _freeze_edit_controls(self, parent: tk.Widget) -> None:
         """Suspend edits during saving without rebuilding or losing lock states."""
@@ -325,6 +343,8 @@ class PermissionWindow:
             self._render_job = None
         for child in self.body.winfo_children():
             child.destroy()
+        self._permission_controls.clear()
+        self._group_controls.clear()
         if not self.doc:
             return
         doc = self.doc
@@ -357,8 +377,11 @@ class PermissionWindow:
             actions = ttk.Frame(card)
             actions.pack(fill="x", pady=(0, 5))
             ttk.Label(actions, text=f"{len(options)} 项权限", foreground="#6b7785").pack(side="left")
-            ttk.Button(actions, text="全选", width=7, command=lambda opts=options: self._all(True, opts), state="disabled" if doc.locked else "normal").pack(side="right")
-            ttk.Button(actions, text="取消全选", width=9, command=lambda opts=options: self._all(False, opts), state="disabled" if doc.locked else "normal").pack(side="right", padx=6)
+            for text, checked, width in (("全选", True, 7), ("取消全选", False, 9)):
+                button = ttk.Button(actions, text=text, width=width,
+                                    command=lambda opts=options, value=checked: self._all(value, opts))
+                button.pack(side="right", padx=0 if checked else 6)
+                self._group_controls.append((button, options))
             grid = ttk.Frame(card)
             grid.pack(fill="x")
             grid.columnconfigure(0, weight=1, uniform="permission")
@@ -376,7 +399,8 @@ class PermissionWindow:
                 text = o.label + ("（后台锁定）" if o.disabled else "")
                 cb = ttk.Checkbutton(cell, text=text, variable=self.vars[o.key], command=lambda key=o.key: self._toggle(key))
                 cb.pack(anchor="w", fill="x")
-                if doc.locked or o.disabled:
+                self._permission_controls.append((cb, o))
+                if not doc.editable(o):
                     cb.configure(state="disabled")
                 # Wrap native checkbox text rather than truncate long permission names.
                 cb.configure(style="CashierPermission.TCheckbutton")
@@ -384,6 +408,7 @@ class PermissionWindow:
                     ttk.Label(cell, text=o.hint, foreground="#7a8795", wraplength=310).pack(anchor="w", fill="x", padx=(22, 0))
             if self.busy:
                 self._freeze_edit_controls(self.body)
+            self._sync_permission_controls()
             if start + 35 < len(work):
                 self._render_job = self.window.after(1, lambda: batch(start + 35))
         ttk.Style(self.window).configure("CashierPermission.TCheckbutton", wraplength=320)
@@ -436,6 +461,10 @@ class PermissionWindow:
     def _set_setting(self, key: str) -> None:
         if self.doc and not self.busy:
             self.doc.settings[key] = self.setting_vars[key].get()
+            if key == "allowMyShopLoginAuth":
+                self._sync_permission_controls()
+                self.notice.set("已禁止登录我的店铺，下方权限已锁定，保留原勾选状态" if not self.doc.category_editable("myShop")
+                                else "已允许登录我的店铺，下方权限可编辑")
             self._summary()
 
     def _range_button(self, parent: ttk.Frame, key: str, hint: str) -> None:

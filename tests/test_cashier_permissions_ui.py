@@ -281,6 +281,120 @@ class CashierWindowTests(unittest.TestCase):
         self.assertEqual(len(self.editor.children), before)
         self.assertIn('暂不支持修改', self.editor.notice.get())
 
+    def show_myshop(self):
+        self.editor.category = 'myShop'
+        self.editor.sub = 'all'
+        self.editor._render(); self.root.update()
+
+    def set_shop_login(self, label):
+        button = next(b for b in self.widgets(self.editor.body, ttk.Radiobutton)
+                      if str(b.cget('text')) == label)
+        button.invoke(); self.root.update()
+        return button
+
+    def test_myshop_disable_locks_all_child_controls_in_place_and_keeps_radios_enabled(self):
+        self.show_myshop()
+        controls = self.widgets(self.editor.body, ttk.Checkbutton)
+        groups = self.widgets(self.editor.body, ttk.Button)
+        before = [str(w) for w in controls + groups]
+        original = self.editor.doc.selected.copy()
+        scroll = self.editor.canvas.yview()
+        self.set_shop_login('不允许')
+        self.assertTrue(controls)
+        self.assertTrue(all(cb.instate(['disabled']) for cb in controls))
+        self.assertTrue(all(b.instate(['disabled']) for b in groups))
+        self.assertTrue(self.editor.all_btn.instate(['disabled']))
+        self.assertTrue(self.editor.none_btn.instate(['disabled']))
+        self.assertTrue(all(not b.instate(['disabled']) for b in self.widgets(self.editor.body, ttk.Radiobutton)))
+        for cb in controls:
+            cb.invoke()
+        for button in groups:
+            button.invoke()
+        self.assertEqual(self.editor.doc.selected, original)
+        self.assertEqual(before, [str(w) for w in self.widgets(self.editor.body, ttk.Checkbutton) + self.widgets(self.editor.body, ttk.Button)])
+        self.assertEqual(scroll, self.editor.canvas.yview())
+        self.assertIsNone(self.editor._filter_job)
+        self.assertIn('保留原勾选状态', self.editor.notice.get())
+        self.set_shop_login('允许')
+        self.assertTrue(all(not cb.instate(['disabled']) for cb in controls))
+        self.assertTrue(all(not b.instate(['disabled']) for b in groups))
+        self.assertFalse(self.editor.all_btn.instate(['disabled']))
+        self.assertEqual(self.editor.doc.selected, original)
+        controls[0].invoke()
+        self.assertNotEqual(self.editor.doc.selected, original)
+
+    def test_global_actions_and_busy_resume_cannot_bypass_disabled_shop(self):
+        self.show_myshop(); self.set_shop_login('不允许')
+        before = {o.key: self.editor.doc.selected[o.key] for o in self.editor.doc.options if o.category == 'myShop'}
+        self.assertFalse(self.editor.global_all_btn.instate(['disabled']))
+        for button in (self.editor.global_all_btn, self.editor.global_none_btn):
+            button.invoke(); self.root.update()
+            self.assertEqual(before, {k: self.editor.doc.selected[k] for k in before})
+        self.editor._busy(True); self.editor._busy(False)
+        self.assertTrue(all(cb.instate(['disabled']) for cb in self.widgets(self.editor.body, ttk.Checkbutton)))
+        self.editor.category = 'client'; self.editor._render(); self.root.update()
+        self.assertFalse(self.checkbox('允许收银').instate(['disabled']))
+        self.assertFalse(self.editor.all_btn.instate(['disabled']))
+        self.show_myshop()
+        self.assertTrue(all(cb.instate(['disabled']) for cb in self.widgets(self.editor.body, ttk.Checkbutton)))
+        self.editor._filter()
+        self.root.update()
+        self.assertTrue(all(cb.instate(['disabled']) for cb in self.widgets(self.editor.body, ttk.Checkbutton)))
+
+    def test_server_reload_controls_shop_gate_without_overriding_role_locks(self):
+        self.show_myshop()
+        for value in ('0', '1'):
+            doc = deepcopy(self.service.document); doc.settings['allowMyShopLoginAuth'] = value
+            doc._initial = doc.snapshot()
+            self.editor._loaded(self.editor.token, doc); self.root.update()
+            for cb in self.widgets(self.editor.body, ttk.Checkbutton):
+                self.assertEqual(cb.instate(['disabled']), value == '0')
+        doc = deepcopy(self.service.document); doc.locked = True
+        self.editor._loaded(self.editor.token, doc); self.root.update()
+        self.assertTrue(all(cb.instate(['disabled']) for cb in self.widgets(self.editor.body, ttk.Checkbutton)))
+        self.assertTrue(all(b.instate(['disabled']) for b in self.widgets(self.editor.body, ttk.Radiobutton)))
+
+    def test_reset_and_save_completion_keep_correct_shop_gate(self):
+        self.show_myshop(); self.set_shop_login('不允许')
+        self.editor.save_btn.invoke()
+        self.assertTrue(self.editor.saving)
+        self.service.document = deepcopy(self.editor.doc)
+        self.service.document._initial = self.service.document.snapshot()
+        self.host.runner.calls[-1][1]('写入并核对成功')
+        self.assertEqual(self.editor.save_progress.get(), 100)
+        self.assertTrue(all(cb.instate(['disabled']) for cb in self.widgets(self.editor.body, ttk.Checkbutton)))
+        self.set_shop_login('允许')
+        self.assertTrue(all(not cb.instate(['disabled']) for cb in self.widgets(self.editor.body, ttk.Checkbutton)))
+        self.editor.reset_btn.invoke(); self.root.update()
+        self.assertEqual(self.editor.doc.settings['allowMyShopLoginAuth'], '0')
+        self.assertTrue(all(cb.instate(['disabled']) for cb in self.widgets(self.editor.body, ttk.Checkbutton)))
+
+    def test_shop_controls_created_by_later_render_batches_obey_current_gate(self):
+        from dataclasses import replace
+        seed = next(o for o in self.editor.doc.options if o.category == 'myShop')
+        for index in range(70):
+            option = replace(seed, key=f'myshop:extra:{index}', label=f'附加权限{index}')
+            self.editor.doc.options.append(option)
+            self.editor.doc.selected[option.key] = False
+            self.editor.vars[option.key] = tk.BooleanVar(master=self.editor.window, value=False)
+        self.editor.doc._initial = self.editor.doc.snapshot()
+        self.editor.category = 'myShop'; self.editor.sub = 'all'
+        self.editor._render()
+        radio = next(b for b in self.widgets(self.editor.body, ttk.Radiobutton)
+                     if str(b.cget('text')) == '不允许')
+        radio.invoke()
+        import time
+        deadline = time.monotonic() + 3
+        while self.editor._render_job and time.monotonic() < deadline:
+            self.root.update()
+            time.sleep(.005)
+        self.assertIsNone(self.editor._render_job)
+        controls = self.widgets(self.editor.body, ttk.Checkbutton)
+        self.assertGreater(len(controls), 70)
+        self.assertTrue(all(cb.instate(['disabled']) for cb in controls))
+        self.set_shop_login('允许')
+        self.assertTrue(all(not cb.instate(['disabled']) for cb in controls))
+
 
 if __name__ == '__main__':
     unittest.main()
