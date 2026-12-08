@@ -36,7 +36,7 @@ class TableFragment(HTMLParser):
         if tag in {"script", "style"}:
             self._ignored += 1
         if tag == "tr":
-            self._row = Row({k: a[k] for k in ("data", "data-id") if k in a})
+            self._row = Row({k: a[k] for k in ("data", "data-id", "data-userid", "data-uid") if k in a})
         elif tag in {"td", "th"} and self._row is not None:
             self._cell = Cell(header=tag == "th", attrs={k: a[k] for k in ("data-col", "colspan") if k in a})
             self._row.cells.append(self._cell)
@@ -145,7 +145,9 @@ class ManagementReader:
                     continue
                 raise ValueError("收银员列表格式已变化")
             cells = row.cells
-            output.append(dict(zip((c[0] for c in COLUMNS["cashiers"]), (shown(cells[i].text) for i in (0, 1, 2, 3, 5, 6, 7)))))
+            item = dict(zip((c[0] for c in COLUMNS["cashiers"]), (shown(cells[i].text) for i in (0, 1, 2, 3, 5, 6, 7))))
+            item.update(_cashier_id=row.attrs.get("data-id", ""), _user_id=row.attrs.get("data-userid", ""), _cashier_uid=row.attrs.get("data-uid", ""))
+            output.append(item)
         return output
 
     def _payments(self, data: dict) -> list[dict[str, str]]:

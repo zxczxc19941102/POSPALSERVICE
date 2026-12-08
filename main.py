@@ -2932,7 +2932,8 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
         self._promotion_token = None
         self._miniapp_token = None
         self._miniapp_busy = False
-        write_pending = self._profile_token is not None
+        permission_editor = getattr(self, "_permission_editor", None)
+        write_pending = self._profile_token is not None or bool(permission_editor and permission_editor.saving)
         self._stop_backend_work()
         self._stop_reports_work()
         self._busy = False

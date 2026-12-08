@@ -8,9 +8,10 @@ from typing import Callable
 
 from management import COLUMNS, TITLES, ManagementReader
 from profile_edit import ProfileWriter
+from cashier_permissions_ui import CashierPermissionsMixin
 
 
-class BackendPanelMixin:
+class BackendPanelMixin(CashierPermissionsMixin):
     """Reuse the host Session, async queue, account generation and child placement."""
 
     def _build_backend_panel(self) -> None:
@@ -32,6 +33,8 @@ class BackendPanelMixin:
             toolbar.pack(fill="x")
             button = ttk.Button(toolbar, text="获取" + title, command=lambda k=kind: self._fetch_management(k))
             button.pack(side="left")
+            if kind == "cashiers":
+                ttk.Button(toolbar, text="设置收银员权限", command=self._open_cashier_permissions).pack(side="left", padx=(8, 0))
             search = tk.StringVar(master=self, value="")
             entry = ttk.Entry(toolbar, textvariable=search, width=28)
             entry.pack(side="left", padx=8)
@@ -58,6 +61,8 @@ class BackendPanelMixin:
             entry.bind("<Return>", lambda _e, k=kind: self._filter_management(k))
             menu = tk.Menu(tree, tearoff=False)
             menu.add_command(label="查看明细", command=lambda k=kind: self._management_detail(k))
+            if kind == "cashiers":
+                menu.add_command(label="设置收银员权限", command=self._open_cashier_permissions)
             self._management_widgets[kind]["menu"] = menu
             tree.bind("<Button-3>", lambda event, k=kind: self._management_menu(event, k))
             tree.bind("<Double-1>", lambda event, k=kind: self._management_open_row(event, k))
@@ -182,6 +187,7 @@ class BackendPanelMixin:
         self._profile_windows.clear()
 
     def _stop_backend_work(self) -> None:
+        self._stop_cashier_permissions()
         self._management_tokens.clear()
         for kind in list(self._management_jobs):
             self._cancel_management_render(kind)
