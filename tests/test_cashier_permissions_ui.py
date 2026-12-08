@@ -205,5 +205,82 @@ class CashierWindowTests(unittest.TestCase):
         self.assertIn('缺少后台标识',self.host.messages[-1][0])
 
 
+    def test_no_difference_save_uses_label_without_dialog_or_worker(self):
+        before = len(self.host.runner.calls)
+        with patch('cashier_permissions_ui.tk.Toplevel') as window:
+            self.editor.save_btn.invoke()
+        window.assert_not_called()
+        self.assertEqual(self.editor.notice.get(), '权限与上一次无差异')
+        self.assertEqual(len(self.host.runner.calls), before)
+        self.assertFalse(self.editor.saving)
+
+    def test_selection_cancel_and_all_never_recreate_visible_widgets(self):
+        before = [str(w) for w in self.widgets(self.editor.body, ttk.Checkbutton)]
+        position = self.editor.canvas.yview()
+        cash = self.checkbox('允许收银')
+        cash.invoke(); cash.invoke()
+        self.editor.global_all_btn.invoke()
+        self.editor.global_none_btn.invoke()
+        self.root.after(220, self.root.quit); self.root.mainloop()
+        self.assertEqual(before, [str(w) for w in self.widgets(self.editor.body, ttk.Checkbutton)])
+        self.assertEqual(position, self.editor.canvas.yview())
+        self.assertIsNone(self.editor._filter_job)
+
+    def test_direct_save_stages_and_success_do_not_rebuild_controls(self):
+        self.checkbox('允许收银').invoke()
+        before = [str(w) for w in self.widgets(self.editor.body, ttk.Checkbutton)]
+        with patch('cashier_permissions_ui.tk.Toplevel') as window:
+            self.editor.save_btn.invoke()
+        window.assert_not_called()
+        self.assertTrue(self.editor.saving)
+        self.assertEqual(self.editor.save_progress.get(), 0)
+        self.assertEqual(len(self.host.runner.calls), 2)
+        target, success, error, progress = self.host.runner.calls[-1]
+        progress((15, '核对')); self.assertEqual(self.editor.save_progress.get(), 15)
+        progress((75, '回读')); self.assertEqual(self.editor.save_progress.get(), 75)
+        self.assertTrue(all(cb.instate(['disabled']) for cb in self.widgets(self.editor.body, ttk.Checkbutton)))
+        self.service.document = deepcopy(self.editor.doc)
+        self.service.document._initial = self.service.document.snapshot()
+        success('已重新读取并核对')
+        self.assertEqual(self.editor.save_progress.get(), 100)
+        self.assertEqual(self.editor.doc.changes(), [])
+        self.assertEqual(before, [str(w) for w in self.widgets(self.editor.body, ttk.Checkbutton)])
+        self.assertFalse(self.checkbox('允许收银').instate(['disabled']))
+        progress((50, '旧进度')); self.assertEqual(self.editor.save_progress.get(), 100)
+        self.editor.save_btn.invoke()
+        self.assertEqual(self.editor.notice.get(), '权限与上一次无差异')
+        self.assertEqual(len(self.host.runner.calls), 2)
+
+    def test_failed_save_keeps_last_progress_and_label_no_false_success(self):
+        self.checkbox('允许收银').invoke(); self.editor.save_btn.invoke()
+        target, success, error, progress = self.host.runner.calls[-1]
+        progress((75, '回读')); self.service.uncertain = True
+        error(PermissionError('保存未能核对，请重新读取'))
+        self.assertFalse(self.editor.saving)
+        self.assertEqual(self.editor.save_progress.get(), 75)
+        self.assertIn('未完成', self.editor.progress_text.get())
+        self.assertEqual(str(self.editor.save_btn.cget('state')), 'disabled')
+        progress((100, '旧进度')); self.assertEqual(self.editor.save_progress.get(), 75)
+
+    def test_stale_save_progress_is_ignored_after_account_switch(self):
+        self.checkbox('允许收银').invoke(); self.editor.save_btn.invoke()
+        progress = self.host.runner.calls[-1][3]
+        self.host.account = 'another-account'
+        progress((100, '旧结果'))
+        self.assertEqual(self.editor.save_progress.get(), 0)
+
+    def test_unavailable_range_has_disabled_control_and_never_opens_editor(self):
+        self.editor.doc.unavailable_ranges.add('AssignPaymentCodes')
+        self.editor._render(); self.root.update()
+        buttons = [b for b in self.widgets(self.editor.body, ttk.Button)
+                   if b.cget('text') == '后台未返回可核对范围']
+        self.assertEqual(len(buttons), 1)
+        self.assertEqual(str(buttons[0].cget('state')), 'disabled')
+        before = len(self.editor.children)
+        self.editor._choose_range('AssignPaymentCodes')
+        self.assertEqual(len(self.editor.children), before)
+        self.assertIn('暂不支持修改', self.editor.notice.get())
+
+
 if __name__ == '__main__':
     unittest.main()

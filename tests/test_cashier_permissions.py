@@ -292,4 +292,129 @@ class SaveLifecycleTests(unittest.TestCase):
         self.assertNotIn('synthetic-private-value',repr(rows))
 
 
+class PermissionProgressRegressionTests(unittest.TestCase):
+    def test_allow_cash_field_cancel_and_enable_preserve_other_data(self):
+        s = service()
+        for checked in (False, True):
+            with self.subTest(checked=checked):
+                d = deepcopy(s.document)
+                d.set_option("field:cashAuth", checked)
+                payload, _ = s.build_payload(d.snapshot())
+                self.assertIs(payload["authFrontend"], checked)
+                self.assertEqual(payload["password"], s._raw["password"])
+                self.assertEqual(payload["cashierAuths"], s._raw["cashierAuths"])
+
+    def test_shop_type_one_projects_legacy_grant_both_directions(self):
+        from cashier_permissions import permission_states
+        raw = raw_employee()
+        raw["myShopCommonAuths"].append({"authUid": "shop-legacy", "dataType": 1, "enable": 1})
+        raw["cashierAuths"].append({"authUid": "shop-legacy"})
+        tree = MYSHOP + '<li><input class="option" type="checkbox" value="shop-legacy" data-data-type="1">旧版店铺权限</li>'
+        s = service(); s._raw = raw
+        s.document = parse_permissions(HTML, raw, {"myShop": tree}, CFG)
+        d = deepcopy(s.document)
+        key = "myshop:1:shop-legacy"
+        for state in (False, True):
+            d.set_option(key, state)
+            payload, _ = s.build_payload(d.snapshot())
+            self.assertEqual("shop-legacy" in {uid(x) for x in payload["cashierAuths"]}, state)
+            self.assertEqual(permission_states(d.options, payload), d.selected)
+
+    def test_observed_absent_and_disabled_defaults_are_equivalent_not_enabled(self):
+        from cashier_permissions import DEFAULT_DENIED_UIDS
+        for grant in DEFAULT_DENIED_UIDS:
+            a = raw_employee(); b = deepcopy(a)
+            b['cashierAuths'].append({'authUid': grant, 'enable': 0})
+            self.assertEqual(_semantic(a), _semantic(b))
+            b['cashierAuths'][-1]['enable'] = 1
+            self.assertNotEqual(_semantic(a), _semantic(b))
+        a = raw_employee(); b = deepcopy(a)
+        b['cashierAuths'].append({'authUid': 'unknown', 'enable': 0})
+        self.assertNotEqual(_semantic(a), _semantic(b))
+
+    def test_every_fixture_checkbox_roundtrip_and_reversed_mapping(self):
+        from cashier_permissions import permission_states
+        s = service()
+        for option in s.document.options:
+            if not s.document.editable(option):
+                continue
+            for state in (False, True):
+                with self.subTest(key=option.key, state=state):
+                    d = deepcopy(s.document); d.set_option(option.key, state)
+                    if d.checked('cb_limitRoundingMaxAmount'):
+                        d.values['limitRoundingMaxAmount'] = '1'
+                    payload, _ = s.build_payload(d.snapshot())
+                    self.assertEqual(permission_states(d.options, payload), d.selected)
+
+    def test_empty_extension_relation_matches_absent_but_numeric_value_does_not(self):
+        a = raw_employee(); a['cashierExt'] = None
+        b = deepcopy(a); b['cashierExt'] = {'id': 999, 'userId': 34, 'lowestDiscount': None}
+        self.assertEqual(_semantic(a), _semantic(b))
+        b['cashierExt']['lowestDiscount'] = 0
+        self.assertNotEqual(_semantic(a), _semantic(b))
+
+    def test_known_numeric_parameters_compare_decimal_meaning_only(self):
+        a = raw_employee(); a['cashierExt'] = {'lowestDiscountPrice': '1.00', 'unknown': '001'}
+        b = deepcopy(a); b['cashierExt']['lowestDiscountPrice'] = 1.0
+        self.assertEqual(_semantic(a), _semantic(b))
+        b['cashierExt']['lowestDiscountPrice'] = 1.01
+        self.assertNotEqual(_semantic(a), _semantic(b))
+        b = deepcopy(a); b['cashierExt']['unknown'] = '1'
+        self.assertNotEqual(_semantic(a), _semantic(b))
+
+    def test_unverifiable_scope_changes_rejected_before_network(self):
+        s = service(); s.document.unavailable_ranges.add('AssignPaymentCodes')
+        s.document.choices['AssignPaymentCodes'] = [('101', '测试支付')]
+        d = deepcopy(s.document); d.ranges['AssignPaymentCodes'] = ['101']
+        s._post = Mock(); s._read = Mock()
+        with self.assertRaisesRegex(PermissionError, '未返回可核对字段'):
+            s.save(d.snapshot())
+        s._post.assert_not_called(); s._read.assert_not_called()
+
+    def test_checkbox_semantic_verification_independent_of_raw_payload_comparison(self):
+        s = service(); d = deepcopy(s.document); d.set_option('field:cashAuth', False)
+        s.build_payload = Mock(return_value=(deepcopy(s._raw), d))
+        s._read = Mock(return_value=deepcopy(s._raw))
+        s._post = Mock(return_value={'successed': True}); events = []
+        with self.assertRaises(PermissionError):
+            s.save(d.snapshot(), events.append)
+        self.assertNotIn(100, [event[0] for event in events])
+        self.assertTrue(s.uncertain)
+
+    def test_progress_finishes_only_after_verified_readback(self):
+        s = service(); events = []
+        s._read = Mock(return_value=deepcopy(s._raw))
+        s._post = Mock(return_value={'successed': True})
+        def progress(event):
+            if event[0] == 100:
+                self.assertEqual(s._read.call_count, 2)
+            events.append(event)
+        s.save(s.document.snapshot(), progress)
+        self.assertEqual([e[0] for e in events], [0, 15, 30, 50, 75, 90, 100])
+
+    def test_rejected_readback_never_reports_100(self):
+        s = service(); after = deepcopy(s._raw); after['authFrontend'] = False
+        s._read = Mock(side_effect=[deepcopy(s._raw), after])
+        s._post = Mock(return_value={'successed': True}); events = []
+        with self.assertRaises(PermissionError):
+            s.save(s.document.snapshot(), events.append)
+        self.assertEqual(events[-1][0], 90)
+        self.assertNotIn(100, [event[0] for event in events])
+        self.assertTrue(s.uncertain)
+
+    def test_cancel_after_submit_never_reports_complete_or_retries(self):
+        s = service(); events = []
+        s._read = Mock(return_value=deepcopy(s._raw))
+        s._post = Mock(return_value={'successed': True})
+        def progress(event):
+            events.append(event)
+            if event[0] == 75:
+                s.close()
+        with self.assertRaises(PermissionError):
+            s.save(s.document.snapshot(), progress)
+        self.assertNotIn(100, [event[0] for event in events])
+        self.assertTrue(s.uncertain)
+        self.assertEqual(sum(c.args[0] == '/Cashier/SaveCashier' for c in s._post.call_args_list), 1)
+
+
 if __name__ == '__main__':unittest.main()

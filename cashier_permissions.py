@@ -10,6 +10,8 @@ from typing import Any, Callable, Iterable
 from reports import Fragment, HtmlNode
 
 REVERSED = frozenset("1356752338915953766 1369635735297559806 1473430314500210927 1546936201905271241 1721804323489124745 1604401832022021415 1401955886445701772 1599639415973965160 1369619075620716938 1356752201808131018 1382652989415116854 122443288239504860 1224432882395000001 1473430314500210940 1565232655475777109".split())
+# Read-back materializes these absent mobile/shop grants as enable=0 (also denied).
+DEFAULT_DENIED_UIDS = frozenset({"1743150784765100023", "1743150784765100024", "1657598202209171207"})
 DEPENDENCIES = {
     "auth_showStock": "auth_stockTaking", "auth_changeToZero": "auth_stockTaking",
     "auth_stockTakingShowPurchasePrice": "auth_stockTaking", "auth_submitStockTaking": "auth_stockTaking",
@@ -88,6 +90,7 @@ class PermissionDocument:
     choices: dict[str, list[tuple[str, str]]] = field(default_factory=dict)
     locked: bool = False
     notices: list[str] = field(default_factory=list)
+    unavailable_ranges: set[str] = field(default_factory=set)
     independent_stock: bool = False
     _initial: dict = field(default_factory=dict, repr=False)
 
@@ -221,6 +224,8 @@ class PermissionDocument:
             if changed and self.selected.get(option.key) and parent and not self.selected.get(parent.key):
                 raise PermissionError(f"{option.label}需要先勾选{parent.label}")
         for key, selected in self.ranges.items():
+            if key in self.unavailable_ranges and set(selected) != set(self._initial["ranges"].get(key, [])):
+                raise PermissionError(f"{RANGE_LABELS[key]}当前后台未返回可核对字段，暂不支持修改")
             known = {str(value) for value, _label in self.choices.get(key, [])}
             unknown = set(map(str, selected)) - known
             if unknown:
@@ -262,6 +267,24 @@ def _permission_maps(raw: dict) -> tuple[dict, set, dict]:
     return client, web, common
 
 
+def permission_states(options: Iterable[PermissionOption], raw: dict) -> dict[str, bool]:
+    """Decode every visible checkbox from server data, including reversed grants."""
+    client, web, common = _permission_maps(raw)
+    result: dict[str, bool] = {}
+    for option in options:
+        if option.kind == "field":
+            checked = active(raw.get("authFrontend" if option.ids[0] == "cashAuth" else "authBackend"))
+        elif option.kind == "web":
+            checked = all(value in web for value in option.ids)
+        elif option.kind == "myshop":
+            checked = all(common.get((option.data_type, value), False) for value in option.ids)
+        else:
+            checked = all((value not in client) if value in REVERSED else
+                          (value in client and active(client[value].get("enable", 1))) for value in option.ids)
+        result[option.key] = checked
+    return result
+
+
 def parse_permissions(html: str, raw: dict, trees: dict[str, str], cfg: dict, locked: bool = False, ai: bool = False) -> PermissionDocument:
     """Read real public form metadata without executing any server-provided scripts."""
     fragment = Fragment(html)
@@ -270,7 +293,6 @@ def parse_permissions(html: str, raw: dict, trees: dict[str, str], cfg: dict, lo
         raise PermissionError("无法读取权限表单，请确认登录有效且有员工编辑权限")
     flags = {k: v == "true" for k, v in re.findall(r"\b(?:var\s+)?(has\w+|onlyAllowUseRoleAuth)\s*=\s*(true|false)\s*;", html)}
     flags["onlyAllowUseRoleAuth"] = locked or flags.get("onlyAllowUseRoleAuth", False)
-    client, web, common = _permission_maps(raw)
     categories: dict[str, str] = {}
     subtabs: dict[str, dict[str, str]] = {}
     for n in root.walk("div"):
@@ -282,7 +304,6 @@ def parse_permissions(html: str, raw: dict, trees: dict[str, str], cfg: dict, lo
             if parent:
                 subtabs.setdefault(parent.attrs["data-type"], {})[a["data-subtype"]] = n.text()
     options: list[PermissionOption] = []
-    selected: dict[str, bool] = {}
     show, hide = set(map(str, cfg.get("showList", []))), set(map(str, cfg.get("hideList", [])))
     production = {"202609101430000001", "202609101430000002", "202609101430000003", "1784614381549562375", "1784614381549531014", "1784614381549508986", "1795700724658386453"}
     production_visible = bool(show & production)
@@ -347,15 +368,6 @@ def parse_permissions(html: str, raw: dict, trees: dict[str, str], cfg: dict, lo
                 hint = hint[len(label):].strip()
             opt = PermissionOption(key, label, category, sub or "general", group or "常规权限", ids, actual_kind, a.get("id", ""), dt, has_class(n, "memberDepositAuth") or has_class(n, "productionManufacturingAuth"), disabled, hint, a.get("data-webvalue", ""))
             options.append(opt)
-            if actual_kind == "field":
-                checked = active(raw.get("authFrontend" if ids[0] == "cashAuth" else "authBackend"))
-            elif actual_kind == "web":
-                checked = all(value in web for value in ids)
-            elif actual_kind == "myshop":
-                checked = all(common.get((dt, value), False) for value in ids)
-            else:
-                checked = all((value not in client) if value in REVERSED else (value in client and active(client[value].get("enable", 1))) for value in ids)
-            selected[key] = checked
             categories.setdefault(category, CATEGORY_NAMES.get(category, category))
             tabnames.setdefault(sub or "general", group or "常规权限")
 
@@ -376,6 +388,7 @@ def parse_permissions(html: str, raw: dict, trees: dict[str, str], cfg: dict, lo
             collect(Fragment(tree).root, category, "myshop" if category == "myShop" else "web")
         elif category in {"cloud", "cdp", "supply"}:
             categories.pop(category, None)
+    selected = permission_states(options, raw)
     parameters, values = [], {}
     ext = raw.get("cashierExt") or {}
     enterprise = next((n.attrs.get("value") == "1" for n in root.walk("input") if n.attrs.get("id") == "hd_hasEnterpriseProductRequestDiscountAmountLimitAuth"), False)
@@ -417,7 +430,8 @@ def _semantic(raw: dict) -> dict:
     client, web, common = _permission_maps(raw)
     ignored = {"cashierAuths", "cashierWebAuths", "myShopCommonAuths", "myShopAuths", "MyShopCashierCustomMenus", "createdDatetime", "updatedDatetime", "CashierAuthUidTextMapping", "EmployeeRoleUids", "EmployeeRoleUserIds", "employeeRoleName"} | set(RANGE_LABELS)
     result = {k: deepcopy(v) for k, v in raw.items() if k not in ignored}
-    result["cashierAuths"] = sorted((key, str(it.get("enable", 1))) for key, it in client.items())
+    result["cashierAuths"] = sorted((key, str(it.get("enable", 1))) for key, it in client.items()
+                                  if key not in DEFAULT_DENIED_UIDS or active(it.get("enable", 1)))
     result["cashierWebAuths"] = sorted(web)
     result["myShopCommonAuths"] = sorted((str(dt), key, enabled) for (dt, key), enabled in common.items() if enabled)
     for key in RANGE_LABELS:
@@ -429,8 +443,20 @@ def _semantic(raw: dict) -> dict:
         for item in roles if isinstance(item, dict)
     )
     ext = result.get("cashierExt")
-    if isinstance(ext, dict):
-        result["cashierExt"] = {k: str(v) for k, v in ext.items() if v is not None and k not in {"id", "userId", "cashierUid"}}
+    # Saving/clearing the first parameter may create an empty extension relation.
+    result["cashierExt"] = {}
+    for key, value in (ext or {}).items():
+        if value is None or key in {"id", "userId", "cashierUid"}:
+            continue
+        text = str(value)
+        if key in PARAM_LABELS:
+            try:
+                number = Decimal(text)
+                if number.is_finite():
+                    text = format(number.normalize(), "f")
+            except InvalidOperation:
+                pass
+        result["cashierExt"][key] = text
     return result
 
 class CashierPermissionService:
@@ -555,6 +581,9 @@ class CashierPermissionService:
             product = item.get("Product") or {}
             key = str(item.get("productUid") or uid(product, "uid"))
             doc.choices["GiftProducts"].append((key, str(product.get("name") or "已设商品") + " / " + str(product.get("barcode") or "-")))
+        doc.unavailable_ranges = {key for key in ("AssignPaymentCodes", "AssignPromotionRules") if key not in raw}
+        if not any("点单隐藏部分商品分类" in option.label for option in doc.options):
+            doc.unavailable_ranges.add("OrderHiddenCategoryUids")
         for key in RANGE_LABELS:
             doc.ranges[key] = _range_values(raw, key)
             known = {v for v, _ in doc.choices[key]}
@@ -610,6 +639,13 @@ class CashierPermissionService:
                 changed_common = True
                 for value in o.ids:
                     common[(o.data_type, value)] = state
+                    # The server projects dataType=1 shop grants onto legacy cashierAuths.
+                    if o.data_type == 1:
+                        changed_client = True
+                        if state:
+                            client[value] = {**client.get(value, {}), "authUid": value, "enable": 1}
+                        else:
+                            client.pop(value, None)
             else:
                 changed_client = True
                 for value in o.ids:
@@ -681,18 +717,25 @@ class CashierPermissionService:
         result["CashierAuthUidTextMapping"] = self._mapping.copy() or {value: o.label for o in document.options if o.kind in {"client", "field"} for value in o.ids}
         return result
 
-    def save(self, draft: dict) -> str:
+    def save(self, draft: dict, progress: Callable[[tuple[int, str]], None] | None = None) -> str:
         """One guarded write, never retried; success requires authenticated read-back."""
         if not self._writing.acquire(blocking=False):
             raise PermissionError("此工号正在保存，请勿重复提交")
         submitted = False
+        def notify(percent: int, text: str) -> None:
+            self._check()
+            if progress:
+                progress((percent, text))
         try:
+            notify(0, "正在校验修改")
             if self.uncertain:
                 raise PermissionError("上次保存结果尚未核实，请关闭并重新读取权限")
             payload, edited = self.build_payload(draft)
+            notify(15, "读取最新工号，检查并发修改")
             fresh = self._read()
             if _semantic(fresh) != _semantic(self._raw):
                 raise PermissionError("后台工号资料已被其他操作修改，请重新读取后再保存，避免覆盖")
+            notify(30, "检查角色限制与可编辑权限")
             cfg = self._post("/Setting/FindUserConfig", {"userId": self.user_id, "typeNumber": 100002})
             if str((cfg.get("userConfig") or {}).get("configValue", "0")) == "1":
                 raise PermissionError("后台已改为仅角色权限，不允许手动写入")
@@ -701,14 +744,20 @@ class CashierPermissionService:
                 raise PermissionError("后台可编辑权限范围已变化，请重新读取后保存")
             self._check()
             wire = self.wire_payload(payload, edited)
+            notify(50, "正在提交权限更新")
             submitted = True
             self._post("/Cashier/SaveCashier", {"cashierJson": json.dumps(wire, ensure_ascii=False, separators=(",", ":"))})
+            notify(75, "后台已返回，正在重新读取权限")
             readback = self._read()
+            notify(90, "核对权限及受保护资料")
+            if permission_states(edited.options, readback) != edited.selected:
+                raise PermissionError("后台权限勾选状态与提交不一致，请重新读取核对")
             if _semantic(payload) != _semantic(readback):
                 raise PermissionError("后台已接受保存，但回读存在差异，请重新读取核对，不要重复提交")
             self._raw = deepcopy(readback)
             edited._initial = edited.snapshot()
             self.document = edited
+            notify(100, "写入成功，回读核对一致")
             return "后台返回成功，权限写入成功，已重新读取并核对；工号基础资料保持不变"
         except Exception as exc:
             if submitted:

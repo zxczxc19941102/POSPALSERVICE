@@ -16,6 +16,8 @@ class PermissionWindow:
         self.busy, self.closed, self.saving = False, False, False
         self._filter_job = None
         self._render_job = None
+        self._save_token = None
+        self._frozen_controls: dict[tk.Widget, str] = {}
         self.children: list[tk.Toplevel] = []
         self.vars: dict[str, tk.BooleanVar] = {}
         self.param_vars: dict[str, tk.StringVar] = {}
@@ -89,6 +91,13 @@ class PermissionWindow:
         self.window.bind("<MouseWheel>", self._wheel, add="+")
         self.notice = tk.StringVar(master=self.window, value="正在读取官网权限与参数，请稍候…")
         ttk.Label(right, textvariable=self.notice, foreground="#536477", wraplength=720, padding=(0, 8)).pack(fill="x")
+        progress_row = ttk.Frame(outer, padding=(0, 5, 0, 0))
+        progress_row.pack(fill="x")
+        self.save_progress = tk.IntVar(master=self.window, value=0)
+        self.progress_text = tk.StringVar(master=self.window, value="权限更新进度 0% · 等待保存")
+        ttk.Label(progress_row, textvariable=self.progress_text, foreground="#315e89").pack(anchor="w")
+        self.progress_bar = ttk.Progressbar(progress_row, maximum=100, mode="determinate", variable=self.save_progress)
+        self.progress_bar.pack(fill="x", pady=(4, 0))
         ttk.Separator(outer).pack(fill="x", pady=(8, 10))
         bottom = ttk.Frame(outer)
         bottom.pack(fill="x")
@@ -145,11 +154,26 @@ class PermissionWindow:
 
     def _busy(self, state: bool) -> None:
         self.busy = state
+        if state:
+            self._freeze_edit_controls(self.body)
+        else:
+            for widget, previous in self._frozen_controls.items():
+                if widget.winfo_exists():
+                    widget.configure(state=previous)
+            self._frozen_controls.clear()
         self.reload_btn.configure(state="disabled" if state else "normal")
         locked = bool(self.doc and self.doc.locked)
         for button in (self.all_btn, self.none_btn, self.global_all_btn, self.global_none_btn, self.reset_btn):
             button.configure(state="disabled" if state or locked else "normal")
         self.save_btn.configure(state="disabled" if state or not self.doc or self.doc.locked or self.service.uncertain else "normal")
+
+    def _freeze_edit_controls(self, parent: tk.Widget) -> None:
+        """Suspend edits during saving without rebuilding or losing lock states."""
+        for widget in parent.winfo_children():
+            if isinstance(widget, (ttk.Checkbutton, ttk.Radiobutton, ttk.Entry, ttk.Button, ttk.Combobox)):
+                self._frozen_controls.setdefault(widget, str(widget.cget("state")))
+                widget.configure(state="disabled")
+            self._freeze_edit_controls(widget)
 
     def reload(self, initial: bool = False) -> None:
         if self.busy or self.closed:
@@ -171,6 +195,8 @@ class PermissionWindow:
         if not self.valid(token):
             return
         self.doc = deepcopy(doc)
+        self.save_progress.set(0)
+        self.progress_text.set("权限更新进度 0% · 等待保存")
         self.target.set(f"工号 {doc.number}  ·  {doc.name}  ·  角色：{doc.role}")
         self.vars = {key: tk.BooleanVar(master=self.window, value=value) for key, value in doc.selected.items()}
         self.param_vars = {key: tk.StringVar(master=self.window, value=value) for key, value in doc.values.items()}
@@ -193,9 +219,13 @@ class PermissionWindow:
 
     def _error(self, token: object, exc: Exception) -> None:
         if self.valid(token):
+            was_saving = self.saving
             self.saving = False
+            self._save_token = None
             self._busy(False)
-            text = str(exc) if isinstance(exc, PermissionError) else "读取未完成，请检查网络或重新登录"
+            if was_saving:
+                self.progress_text.set(f"权限更新进度 {self.save_progress.get()}% · 未完成，请核对提示")
+            text = str(exc) if isinstance(exc, PermissionError) else ("权限保存未完成，请重新读取核对" if was_saving else "读取未完成，请检查网络或重新登录")
             self.notice.set(text)
             self.host._set_status(text, error=True)
 
@@ -267,7 +297,6 @@ class PermissionWindow:
         if notes:
             self.notice.set("；".join(notes))
         self._summary()
-        self._schedule_filter()
 
     def _all(self, checked: bool, leaves: list | None = None) -> None:
         if not self.doc or self.busy:
@@ -278,7 +307,6 @@ class PermissionWindow:
             var.set(self.doc.selected[key])
         self.notice.set("；".join(notes) or ("已选中全部可编辑权限" if checked else "已取消可编辑权限"))
         self._summary()
-        self._schedule_filter()
 
     def reset(self) -> None:
         if self.doc and not self.busy:
@@ -354,6 +382,8 @@ class PermissionWindow:
                 cb.configure(style="CashierPermission.TCheckbutton")
                 if o.hint:
                     ttk.Label(cell, text=o.hint, foreground="#7a8795", wraplength=310).pack(anchor="w", fill="x", padx=(22, 0))
+            if self.busy:
+                self._freeze_edit_controls(self.body)
             if start + 35 < len(work):
                 self._render_job = self.window.after(1, lambda: batch(start + 35))
         ttk.Style(self.window).configure("CashierPermission.TCheckbutton", wraplength=320)
@@ -390,6 +420,9 @@ class PermissionWindow:
         if not leaves and not params and self.category not in {"productData", "myShop"}:
             ttk.Label(self.body, text="未找到匹配权限" if query else "当前后台未提供此分类权限", padding=20).pack(anchor="w")
 
+        if self.busy:
+            self._freeze_edit_controls(self.body)
+
     def _setting(self, parent: ttk.Frame, key: str, label: str, choices: tuple) -> None:
         bar = ttk.Frame(parent)
         bar.pack(fill="x", pady=5)
@@ -410,11 +443,17 @@ class PermissionWindow:
         row.pack(fill="x", pady=5)
         ttk.Label(row, text=RANGE_LABELS[key], width=20).pack(side="left")
         count = len(self.doc.ranges.get(key, []))
-        ttk.Button(row, text=f"选择范围 · 已选 {count} 项", command=lambda: self._choose_range(key), state="disabled" if self.doc.locked else "normal").pack(side="left")
+        unavailable = key in self.doc.unavailable_ranges
+        ttk.Button(row, text="后台未返回可核对范围" if unavailable else f"选择范围 · 已选 {count} 项",
+                   command=lambda: self._choose_range(key),
+                   state="disabled" if self.doc.locked or unavailable else "normal").pack(side="left")
         ttk.Label(parent, text=hint, foreground="#6b7785", wraplength=650).pack(anchor="w", padx=(0, 0), pady=(0, 5))
 
     def _choose_range(self, key: str) -> None:
         if self.busy or not self.doc or self.doc.locked:
+            return
+        if key in self.doc.unavailable_ranges:
+            self.notice.set(f"{RANGE_LABELS[key]}当前后台未返回可核对字段，暂不支持修改")
             return
         window = tk.Toplevel(self.window)
         window.withdraw()
@@ -546,28 +585,55 @@ class PermissionWindow:
     def save(self) -> None:
         if not self.doc or self.busy:
             return
+        if not self.doc.changes():
+            self.notice.set("权限与上一次无差异")
+            return
         try:
             self.doc.validate()
         except PermissionError as exc:
             self.notice.set(str(exc)); return
-        self.preview(confirm=True)
+        self._commit(self.doc.snapshot())
+
+    def _save_progress_changed(self, token: object, save_token: object, event: tuple[int, str]) -> None:
+        """Apply worker phase notifications on Tk's main thread, never by timer."""
+        if not self.valid(token) or not self.saving or save_token is not self._save_token:
+            return
+        percent, text = event
+        self.save_progress.set(max(self.save_progress.get(), min(100, max(0, percent))))
+        self.progress_text.set(f"权限更新进度 {self.save_progress.get()}% · {text}")
 
     def _commit(self, snapshot: dict) -> None:
         if self.closed or self.busy or not self.valid(self.token):
             return
+        if not self.doc or not self.doc.changes():
+            self.notice.set("权限与上一次无差异")
+            return
         self.saving = True
+        self._save_token = save_token = object()
+        self.save_progress.set(0)
+        self.progress_text.set("权限更新进度 0% · 正在校验修改")
         self._busy(True)
         self.notice.set("正在核对最新工号并写入权限，随后自动回读验证…")
         token = self.token
         service = self.service
         def saved(text: str) -> None:
-            if not self.valid(token):
+            if not self.valid(token) or save_token is not self._save_token:
                 return
             self.saving = False
-            self._loaded(token, service.document)
+            self._save_token = None
+            # Keep existing controls, scroll position and focus after successful save.
+            self.doc = deepcopy(service.document)
+            self._busy(False)
+            self._summary()
+            self.save_progress.set(100)
+            self.progress_text.set("权限更新进度 100% · 写入成功，回读核对一致")
             self.notice.set(text)
             self.host._set_status(text)
-        self.host.app.async_runner.submit(lambda: service.save(snapshot), saved, lambda exc: self._error(token, exc))
+        self.host.app.async_runner.submit_progress(
+            lambda progress: service.save(snapshot, progress), saved,
+            lambda exc: self._error(token, exc) if save_token is self._save_token else None,
+            lambda event: self._save_progress_changed(token, save_token, event))
+
 
 
 class CashierPermissionsMixin:
