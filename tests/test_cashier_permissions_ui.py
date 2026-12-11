@@ -86,6 +86,51 @@ class CashierWindowTests(unittest.TestCase):
             self.assertEqual(str(button.cget('state')), 'normal')
         self.assertEqual(set(self.editor.navigation.get_children()), set(self.editor.doc.categories))
 
+    def test_navigation_fits_three_digit_counts_without_changing_selection(self):
+        from dataclasses import replace
+        from tkinter import font as tkfont
+
+        seed = self.editor.doc.options[0]
+        for category, selected, total in (("client", 138, 140), ("cloud", 273, 300)):
+            self.editor.doc.options = [o for o in self.editor.doc.options if o.category != category]
+            self.editor.doc.categories[category] = "收银端" if category == "client" else "云端权限"
+            if not self.editor.navigation.exists(category):
+                self.editor.navigation.insert("", "end", iid=category, text=self.editor.doc.categories[category])
+            for index in range(total):
+                option = replace(seed, key=f"layout:{category}:{index}", category=category)
+                self.editor.doc.options.append(option)
+                self.editor.doc.selected[option.key] = index < selected
+        before = self.editor.doc.snapshot()
+        self.editor._summary()
+        font = tkfont.Font(root=self.root, font=ttk.Style(self.root).lookup("Treeview", "font") or "TkDefaultFont")
+        for category, text in (("client", "138/140"), ("cloud", "273/300")):
+            self.assertEqual(self.editor.navigation.set(category, "count"), text)
+            self.assertGreaterEqual(self.editor.navigation.column("count", "width"), font.measure(text) + 24)
+        self.assertEqual(self.editor.doc.snapshot(), before)
+
+    def test_navigation_resizes_for_larger_fonts_long_labels_and_window_resize(self):
+        from tkinter import font as tkfont
+
+        style = ttk.Style(self.root)
+        style.configure("PermissionLayoutTest.Treeview", font=("Segoe UI", 18))
+        self.editor.navigation.configure(style="PermissionLayoutTest.Treeview")
+        item = self.editor.navigation.get_children()[0]
+        label = "较长的权限分类名称"
+        self.editor.navigation.item(item, text=label)
+        self.editor.navigation.set(item, "count", "9999/10000")
+        self.editor.navigation.selection_set(item)
+        self.editor._fit_navigation_columns()
+        self.editor.window.geometry("780x560")
+        self.editor.window.deiconify()
+        self.root.update()
+        font = tkfont.Font(root=self.root, font=("Segoe UI", 18))
+        self.assertGreaterEqual(self.editor.navigation.column("count", "width"), font.measure("9999/10000") + 24)
+        self.assertGreaterEqual(self.editor.navigation.column("#0", "width"), font.measure(label) + 32)
+        self.assertGreaterEqual(self.editor.navigation.winfo_width(),
+                                self.editor.navigation.column("count", "width") + self.editor.navigation.column("#0", "width"))
+        self.assertEqual(self.editor.navigation.selection(), (item,))
+        self.editor.window.withdraw()
+
     def test_checkbox_invocation_applies_exclusion_and_dependency(self):
         self.checkbox('盲交').invoke()
         self.assertTrue(self.editor.doc.checked('auth_inputAmount'))
@@ -394,6 +439,60 @@ class CashierWindowTests(unittest.TestCase):
         self.assertTrue(all(cb.instate(['disabled']) for cb in controls))
         self.set_shop_login('允许')
         self.assertTrue(all(not cb.instate(['disabled']) for cb in controls))
+
+
+    def show_product_scope(self, value="0"):
+        self.editor.doc.settings['limitProductAuth'] = value
+        self.editor.setting_vars['limitProductAuth'].set(value)
+        self.editor.doc.choices['CashierProductAuths'] = [('0', '无'), ('cat-a', '饮料'), ('cat-b', '食品')]
+        self.editor.doc.ranges['CashierProductAuths'] = ['cat-a']
+        self.editor.category, self.editor.sub = 'productData', 'all'
+        self.editor._render(); self.root.update()
+        return self.editor._range_controls['CashierProductAuths']
+
+    def test_product_category_range_follows_limit_without_rerender_or_losing_selection(self):
+        button = self.show_product_scope('0')
+        self.assertTrue(button.instate(['disabled']))
+        radios = self.widgets(self.editor.body, ttk.Radiobutton)
+        next(w for w in radios if str(w.cget('text')) == '指定分类').invoke()
+        self.assertFalse(button.instate(['disabled']))
+        self.assertIs(button, self.editor._range_controls['CashierProductAuths'])
+        self.assertEqual(self.editor.doc.ranges['CashierProductAuths'], ['cat-a'])
+        next(w for w in radios if str(w.cget('text')) == '不限制').invoke()
+        self.assertTrue(button.instate(['disabled']))
+        self.assertEqual(self.editor.doc.ranges['CashierProductAuths'], ['cat-a'])
+        count = len(self.editor.children)
+        self.editor._choose_range('CashierProductAuths')
+        self.assertEqual(len(self.editor.children), count)
+
+    def test_product_scope_obeys_reload_reset_role_lock_and_busy(self):
+        button = self.show_product_scope('1')
+        self.assertFalse(button.instate(['disabled']))
+        self.editor._busy(True); self.assertTrue(button.instate(['disabled']))
+        self.editor._busy(False); self.assertFalse(button.instate(['disabled']))
+        self.editor.doc.locked = True
+        self.editor._sync_range_controls(); self.assertTrue(button.instate(['disabled']))
+        self.editor.doc.locked = False
+        self.editor.doc.unavailable_ranges.add('CashierProductAuths')
+        self.editor._sync_range_controls(); self.assertTrue(button.instate(['disabled']))
+        self.editor.doc.unavailable_ranges.clear()
+        self.editor.doc._initial = self.editor.doc.snapshot()
+        self.editor.setting_vars['limitProductAuth'].set('0')
+        self.editor._set_setting('limitProductAuth')
+        self.assertTrue(button.instate(['disabled']))
+        self.editor.reset()
+        self.assertFalse(self.editor._range_controls['CashierProductAuths'].instate(['disabled']))
+
+    def test_open_product_picker_cannot_apply_after_switch_to_unlimited(self):
+        self.show_product_scope('1')
+        self.editor._choose_range('CashierProductAuths')
+        picker = self.editor.children[-1]
+        buttons = self.widgets(picker, ttk.Button)
+        next(w for w in buttons if str(w.cget('text')) == '清空').invoke()
+        self.editor.setting_vars['limitProductAuth'].set('0')
+        self.editor._set_setting('limitProductAuth')
+        next(w for w in buttons if str(w.cget('text')) == '确定').invoke()
+        self.assertEqual(self.editor.doc.ranges['CashierProductAuths'], ['cat-a'])
 
 
 if __name__ == '__main__':

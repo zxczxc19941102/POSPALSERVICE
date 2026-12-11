@@ -1,0 +1,431 @@
+"""Native marketing queries; all network I/O runs in the existing async runner."""
+from __future__ import annotations
+
+import math
+import time
+import tkinter as tk
+from tkinter import ttk
+
+from marketing import MarketingPageUnavailable, PAGES
+from marketing_query import MarketingQuery, MarketingReader, STATUS_OPTIONS
+from report_table_ui import EMPTY_REPORT_TEXT
+from marketing_table_ui import MarketingTable
+from marketing_actions import MarketingAction, prepare_action
+from mobile_verification import MobileVerification, checked_origin, session_cookies
+from reports import ReportPage
+
+
+class MarketingFilterBar(ttk.Frame):
+    """Wrap intact label/control groups to the next row when space runs out."""
+
+    GAP = 8
+    ROW_GAP = 5
+
+    def __init__(self, master: tk.Misc) -> None:
+        super().__init__(master, height=28)
+        self._items: list[tk.Widget] = []
+        self._layout_job: str | None = None
+        self._layout_key: tuple = ()
+        self.bind("<Configure>", self._schedule_layout, add="+")
+        self.bind("<<ThemeChanged>>", self._schedule_layout, add="+")
+        self.bind("<Destroy>", self._destroy_layout, add="+")
+
+    def add(self, widget: tk.Widget) -> None:
+        """Manage a direct child without making its requested width grow the page."""
+        self._items.append(widget)
+        widget.bind("<Configure>", self._schedule_layout, add="+")
+        self._schedule_layout()
+
+    def group(self) -> ttk.Frame:
+        """Keep a field label with its editor when wrapping."""
+        frame = ttk.Frame(self)
+        self.add(frame)
+        return frame
+
+    def _schedule_layout(self, _event: tk.Event | None = None) -> None:
+        if self._layout_job is None:
+            self._layout_job = self.after_idle(self._layout_items)
+
+    def _layout_items(self) -> None:
+        self._layout_job = None
+        width = self.winfo_width()
+        if width <= 1:
+            return
+        sizes = [(item.winfo_reqwidth(), item.winfo_reqheight()) for item in self._items]
+        key = (width, tuple(sizes))
+        if key == self._layout_key:
+            return
+        self._layout_key = key
+        rows: list[list[tuple[tk.Widget, int, int]]] = [[]]
+        used = 0
+        for item, (requested, height) in zip(self._items, sizes):
+            item_width = min(requested, width)
+            next_width = used + (self.GAP if rows[-1] else 0) + item_width
+            if rows[-1] and next_width > width:
+                rows.append([])
+                used = 0
+            if rows[-1]:
+                used += self.GAP
+            rows[-1].append((item, item_width, height))
+            used += item_width
+        y = 0
+        for row in rows:
+            row_height = max((height for _, _, height in row), default=28)
+            x = 0
+            for item, item_width, height in row:
+                item_y = y + (row_height - height) // 2
+                if (item.winfo_x(), item.winfo_y(), item.winfo_width(), item.winfo_height()) != (x, item_y, item_width, height):
+                    item.place(x=x, y=item_y, width=item_width, height=height)
+                x += item_width + self.GAP
+            y += row_height + self.ROW_GAP
+        # Height is derived from rows, never accumulated across Configure events.
+        new_height = max(28, y - self.ROW_GAP)
+        if self.winfo_reqheight() != new_height:
+            self.configure(height=new_height)
+
+    def _destroy_layout(self, event: tk.Event) -> None:
+        if event.widget is self and self._layout_job is not None:
+            self.after_cancel(self._layout_job)
+            self._layout_job = None
+
+
+class MarketingPanelMixin:
+    """Account-scoped native lists with explicit official editor operations."""
+
+    def _build_marketing_panel(self) -> None:
+        panel = ttk.Frame(self.catalog_pane)
+        self.catalog_pane.add(panel, text="营销")
+        self.marketing_pane = ttk.Notebook(panel)
+        self.marketing_pane.pack(fill="both", expand=True, padx=8, pady=8)
+        self._marketing_workers: dict = {}  # Cancel any legacy worker during teardown.
+        self._marketing_tokens: dict[str, object] = {}
+        self._marketing_status: dict[str, tk.StringVar] = {}
+        self._marketing_widgets: dict[str, dict] = {}
+        self._marketing_states: dict[str, dict] = {}
+        self._marketing_jobs: dict[str, str] = {}
+        for kind, (title, _path) in PAGES.items():
+            page = ttk.Frame(self.marketing_pane, padding=8)
+            self.marketing_pane.add(page, text=title)
+            page.columnconfigure(0, weight=1)
+            page.rowconfigure(2, weight=1)
+            toolbar = MarketingFilterBar(page)
+            toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 6))
+            filters: dict[str, tk.StringVar] = {}
+            widgets: dict = {"filters": filters, "combos": {}, "choices": {},
+                             "render_token": None, "toolbar": toolbar}
+            self._marketing_widgets[kind] = widgets
+            self._marketing_states[kind] = {}
+            if kind != "custom_code":
+                group = toolbar.group()
+                ttk.Label(group, text="门店").pack(side="left")
+                store = ttk.Combobox(group, state="readonly", width=16)
+                store.pack(side="left", padx=(4, 0))
+                widgets["combos"]["store"] = store
+                self._marketing_choices(kind, "store", [("全部门店" if kind == "coupon" else "当前门店", "")])
+            if kind in {"pass", "coupon", "prepaid", "gift", "custom_code"}:
+                filters["keyword"] = tk.StringVar(master=self)
+                group = toolbar.group()
+                ttk.Label(group, text="名称 / 关键字").pack(side="left")
+                entry = ttk.Entry(group, textvariable=filters["keyword"], width=20)
+                entry.pack(side="left", padx=(4, 0))
+                entry.bind("<Return>", lambda _e, k=kind: self._query_marketing(k))
+            if kind in STATUS_OPTIONS:
+                combo = ttk.Combobox(toolbar, state="readonly", width=9)
+                toolbar.add(combo)
+                widgets["combos"]["status"] = combo
+                self._marketing_choices(kind, "status", list(STATUS_OPTIONS[kind]))
+            if kind == "coupon":
+                group = toolbar.group()
+                ttk.Label(group, text="优惠券类型").pack(side="left")
+                combo = ttk.Combobox(group, state="readonly", width=18)
+                combo.pack(side="left", padx=(4, 0))
+                widgets["combos"]["coupon_type"] = combo
+                self._marketing_choices(kind, "coupon_type", [("全部类型", "")])
+            if kind == "prepaid":
+                for key, label, width in (("begin", "开始日期", 12), ("end", "结束日期", 12),
+                                          ("card_number", "卡号", 18)):
+                    filters[key] = tk.StringVar(master=self)
+                    group = toolbar.group()
+                    ttk.Label(group, text=label).pack(side="left")
+                    entry = ttk.Entry(group, textvariable=filters[key], width=width)
+                    entry.pack(side="left", padx=(4, 0))
+                    entry.bind("<Return>", lambda _e, k=kind: self._query_marketing(k))
+                toolbar.add(ttk.Label(toolbar, text="日期格式 YYYY-MM-DD，可留空"))
+            button = ttk.Button(toolbar, text="查询后台数据", style="Primary.TButton",
+                                command=lambda k=kind: self._query_marketing(k))
+            toolbar.add(button)
+            widgets["button"] = button
+            table_frame = ttk.Frame(page)
+            table_frame.grid(row=2, column=0, sticky="nsew")
+            table_frame.rowconfigure(0, weight=1)
+            table_frame.columnconfigure(0, weight=1)
+            tree = MarketingTable(table_frame, command=lambda iid, action, k=kind: self._marketing_action(k, iid, action))
+            tree.grid(row=0, column=0, sticky="nsew")
+            vertical = ttk.Scrollbar(table_frame, orient="vertical", command=tree.yview)
+            vertical.grid(row=0, column=1, sticky="ns")
+            horizontal = ttk.Scrollbar(table_frame, orient="horizontal", command=tree.xview)
+            horizontal.grid(row=1, column=0, sticky="ew")
+            tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+            widgets["tree"] = tree
+            footer = ttk.Frame(page)
+            footer.grid(row=3, column=0, sticky="ew", pady=(5, 0))
+            footer.columnconfigure(0, weight=1)
+            status = tk.StringVar(master=self, value="尚未查询")
+            self._marketing_status[kind] = status
+            ttk.Label(footer, textvariable=status).grid(row=0, column=0, sticky="w")
+            if kind == "coupon":
+                for column, (key, text, delta) in enumerate((("previous", "上一页", -1), ("next", "下一页", 1)), 1):
+                    nav = ttk.Button(footer, text=text, state="disabled",
+                                     command=lambda d=delta: self._turn_marketing(d))
+                    nav.grid(row=0, column=column, padx=3)
+                    widgets[key] = nav
+                size = ttk.Combobox(footer, values=(20, 50, 100), state="readonly", width=5)
+                size.set("50")
+                size.grid(row=0, column=3, padx=5)
+                widgets["page_size"] = size
+                ttk.Label(footer, text="条/页（下次查询）").grid(row=0, column=4)
+
+    def _marketing_choices(self, kind: str, key: str, choices: list[tuple[str, str]]) -> None:
+        widgets = self._marketing_widgets[kind]
+        combo = widgets["combos"][key]
+        old = self._marketing_choice(kind, key)
+        # IDs disambiguate equal store names without ever showing credentials.
+        labels = [label for label, _value in choices]
+        displayed = [(label + " [" + value + "]" if labels.count(label) > 1 else label, value)
+                     for label, value in choices]
+        widgets["choices"][key] = displayed
+        combo.configure(values=[label for label, _value in displayed])
+        combo.current(next((i for i, (_label, value) in enumerate(displayed) if value == old), 0))
+
+    def _marketing_choice(self, kind: str, key: str) -> str:
+        widgets = self._marketing_widgets[kind]
+        choices = widgets["choices"].get(key, [])
+        combo = widgets["combos"].get(key)
+        index = combo.current() if combo is not None else -1
+        return choices[index][1] if 0 <= index < len(choices) else ""
+
+    def _open_marketing_page(self, kind: str) -> None:
+        """Compatibility entrypoint now queries the native panel, never opens a URL."""
+        self._query_marketing(kind)
+
+    def _query_marketing(self, kind: str, page: int = 1, *, navigation: bool = False) -> None:
+        if not self._logged_in:
+            self._set_status("请先登录", error=True)
+            return
+        if (kind not in PAGES or kind in self._marketing_tokens or kind in self._marketing_jobs
+                or kind in self._marketing_workers):
+            return
+        if self._global_stopped:
+            self._set_status("当前已停止全部操作，请先刷新恢复后再查询", error=True)
+            return
+        widgets = self._marketing_widgets[kind]
+        state = self._marketing_states[kind]
+        if navigation:
+            query, size, reader = state["query"], state["result"].page_size, state["reader"]
+        else:
+            query = MarketingQuery(**{key: var.get().strip() for key, var in widgets["filters"].items()},
+                                   **{key: self._marketing_choice(kind, key) for key in widgets["combos"]})
+            size = int(widgets["page_size"].get()) if kind == "coupon" else 50
+            reader = MarketingReader(self.app.get_client())
+        self._cancel_marketing_render(kind)
+        widgets["render_token"] = None
+        widgets["button"].configure(state="disabled")
+        for key in ("previous", "next"):
+            if key in widgets:
+                widgets[key].configure(state="disabled")
+        # Do not leave old matching records visible if the new query fails.
+        widgets["tree"].delete(*widgets["tree"].get_children())
+        widgets["tree"].show_empty("")
+        token, account = object(), self._account_key()
+        self._marketing_tokens[kind] = token
+        self._marketing_status[kind].set("正在查询%s，第 %d 页" % (PAGES[kind][0], page))
+
+        def valid() -> bool:
+            return (self._marketing_tokens.get(kind) is token and self._logged_in
+                    and self._account_key() == account)
+
+        def done(result: ReportPage) -> None:
+            if not valid():
+                return
+            self._marketing_tokens.pop(kind, None)
+            context = reader.contexts[kind]
+            prefix = [("全部门店" if kind == "coupon" else "当前门店", "")]
+            if "store" in widgets["combos"]:
+                self._marketing_choices(kind, "store", prefix + context.stores)
+            if kind == "coupon":
+                self._marketing_choices(kind, "coupon_type", [("全部类型", "")] + context.coupon_types)
+            self._marketing_states[kind] = {"reader": reader, "query": query, "result": result}
+            self._render_marketing(kind, result, account)
+
+        def failed(exc: Exception) -> None:
+            if not valid():
+                return
+            self._marketing_tokens.pop(kind, None)
+            self._marketing_states[kind] = {}
+            widgets["button"].configure(state="normal")
+            text = (str(exc) if isinstance(exc, MarketingPageUnavailable)
+                    else "查询失败：网络超时、连接异常或任务已停止，请重试或重新登录")
+            self._marketing_status[kind].set(text)
+            self._set_status(text, error=True)
+
+        def progress(text: str) -> None:
+            if valid():
+                self._marketing_status[kind].set(text)
+
+        self.app.async_runner.submit_progress(
+            lambda notify: reader.query(kind, query, page, size, notify), done, failed, progress)
+
+    def _render_marketing(self, kind: str, result: ReportPage, account: str) -> None:
+        widgets = self._marketing_widgets[kind]
+        tree = widgets["tree"]
+        keys = tuple("c%d" % i for i in range(len(result.columns)))
+        tree.configure(columns=keys)
+        for index, (key, label) in enumerate(zip(keys, result.columns)):
+            options = result.column_options[index] if index < len(result.column_options) else {}
+            tree.heading(key, text=label)
+            action_width = max((sum(len(a.label) for a in getattr(row, "actions", ())) * 14
+                                + len(getattr(row, "actions", ())) * 16 + 24
+                                for row in result.rows), default=140) if label == "操作" else 0
+            tree.column(key, width=max(100, action_width, options.get("width", 145)), minwidth=50,
+                        anchor=options.get("anchor", "w"))
+        tree.prepare_columns()
+        tree.show_empty(EMPTY_REPORT_TEXT if not result.rows else "")
+        tree.yview_moveto(0)
+        render_token = object()
+        widgets["render_token"] = render_token
+
+        def batch(start: int = 0) -> None:
+            self._marketing_jobs.pop(kind, None)
+            if (widgets.get("render_token") is not render_token or not self._logged_in
+                    or self._account_key() != account):
+                return
+            deadline, index = time.perf_counter() + .006, start
+            while index < len(result.rows):
+                row = result.rows[index]
+                tree.insert("", "end", iid=str(index), values=row.display_values or row.values,
+                            cell_options=row.cell_options)
+                tree.set_actions(str(index), getattr(row, "actions", ()))
+                index += 1
+                if index - start >= 30 or time.perf_counter() >= deadline:
+                    break
+            if index < len(result.rows):
+                self._marketing_status[kind].set("正在显示 %d / %d 条记录" % (index, len(result.rows)))
+                self._marketing_jobs[kind] = self.after(1, lambda: batch(index))
+            else:
+                widgets["button"].configure(state="normal")
+                pages = max(1, math.ceil(result.total / result.page_size))
+                text = (result.summary or "共 %d 条记录" % result.total)
+                if not result.complete:
+                    text += "；第 %d / %d 页，本页 %d 条" % (result.page, pages, len(result.rows))
+                    widgets["previous"].configure(state="normal" if result.page > 1 else "disabled")
+                    widgets["next"].configure(state="normal" if result.page < pages else "disabled")
+                if not result.rows:
+                    text = EMPTY_REPORT_TEXT + "；" + text
+                self._marketing_status[kind].set(text)
+        batch()
+
+    def _marketing_action(self, kind: str, iid: str, action: MarketingAction) -> None:
+        """Capture UI geometry now; permission reads and process waits stay off Tk."""
+        if not self._logged_in:
+            self._set_status("请先登录", error=True)
+            return
+        if (self._global_stopped or kind in self._marketing_workers or kind in self._marketing_tokens
+                or kind in self._marketing_jobs):
+            return
+        state = self._marketing_states.get(kind, {})
+        result = state.get("result")
+        try:
+            index = int(iid)
+            if index < 0 or result is None or action not in getattr(result.rows[index], "actions", ()):
+                return
+        except (ValueError, IndexError):
+            return
+        account, client = self._account_key(), self.app.get_client()
+        root = self.winfo_toplevel()
+        browser = MobileVerification(self._profile_browser_bounds(root, 980, 720), root.winfo_id())
+        self._marketing_workers[kind] = browser
+        widgets = self._marketing_widgets[kind]
+        widgets["button"].configure(state="disabled")
+        self._marketing_status[kind].set("正在核对后台操作权限…")
+
+        def valid() -> bool:
+            return (self._marketing_workers.get(kind) is browser and self._logged_in
+                    and not self._global_stopped and self._account_key() == account)
+
+        def work(notify):
+            # Use a separate reader so a cancelled/late preflight cannot mutate
+            # the active result state or another account's cached metadata.
+            operation = prepare_action(MarketingReader(client), kind, state["query"],
+                                       result.page, result.page_size, action)
+            notify("正在打开所选记录的后台操作…")
+            context = {"mode": "marketing", "origin": checked_origin(client.account_origin),
+                       "path": PAGES[kind][1], "cookies": session_cookies(client),
+                       "user_agent": client.UA, "title": PAGES[kind][0] + " · " + action.label,
+                       "marketing_action": operation}
+            return browser.run(context)
+
+        def done(_message):
+            if not valid():
+                return
+            self._marketing_workers.pop(kind, None)
+            widgets["button"].configure(state="normal")
+            # Even closing without saving reloads only this submodule, preserving
+            # its criteria and coupon page; never announce unverified success.
+            self._query_marketing(kind, result.page, navigation=True)
+
+        def failed(exc):
+            if not valid():
+                return
+            self._marketing_workers.pop(kind, None)
+            widgets["button"].configure(state="normal")
+            text = str(exc) if isinstance(exc, MarketingPageUnavailable) else "后台操作未完成，请重新查询核对；不要重复提交"
+            self._marketing_status[kind].set(text)
+            self._set_status(text, error=True)
+
+        def progress(text):
+            if valid():
+                self._marketing_status[kind].set(text)
+
+        self.app.async_runner.submit_progress(work, done, failed, progress)
+
+    def _turn_marketing(self, delta: int) -> None:
+        result = self._marketing_states["coupon"].get("result")
+        if result and 1 <= result.page + delta <= max(1, math.ceil(result.total / result.page_size)):
+            self._query_marketing("coupon", result.page + delta, navigation=True)
+
+    def _cancel_marketing_render(self, kind: str) -> None:
+        job = self._marketing_jobs.pop(kind, None)
+        if job is not None:
+            self.after_cancel(job)
+
+    def _stop_marketing_pages(self) -> None:
+        """Invalidate queued callbacks immediately, without waiting for network I/O."""
+        for worker in tuple(getattr(self, "_marketing_workers", {}).values()):
+            worker.cancel()
+        self._marketing_workers.clear()
+        self._marketing_tokens.clear()
+        for kind, widgets in getattr(self, "_marketing_widgets", {}).items():
+            self._cancel_marketing_render(kind)
+            widgets["render_token"] = None
+            widgets["button"].configure(state="normal")
+            for key in ("previous", "next"):
+                if key in widgets:
+                    widgets[key].configure(state="disabled")
+            self._marketing_status[kind].set("后台操作已停止")
+
+    def _clear_marketing_data(self) -> None:
+        """Forget account-local results and options on logout or account switch."""
+        self._stop_marketing_pages()
+        for kind, widgets in self._marketing_widgets.items():
+            self._marketing_states[kind] = {}
+            tree = widgets["tree"]
+            tree.delete(*tree.get_children())
+            tree.configure(columns=())
+            tree.show_empty("")
+            for var in widgets["filters"].values():
+                var.set("")
+            if "store" in widgets["combos"]:
+                self._marketing_choices(kind, "store", [("全部门店" if kind == "coupon" else "当前门店", "")])
+            if kind == "coupon":
+                self._marketing_choices(kind, "coupon_type", [("全部类型", "")])
+            self._marketing_status[kind].set("尚未查询")

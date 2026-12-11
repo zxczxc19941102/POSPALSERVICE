@@ -121,6 +121,61 @@ class ProfileWriter:
         self.client._profile_verified = (self._auth_marker(method, password, old_code.strip()), time.monotonic() + 300)
         return "后台身份验证通过，可获取新验证码后保存"
 
+    def binding_context(self, field: str) -> dict:
+        """Read the account page; the original website owns every binding step/write."""
+        from mobile_verification import checked_origin, session_cookies
+        from profile_binding import FIELDS
+
+        if field not in FIELDS:
+            raise ValueError("不支持的绑定资料类型")
+        self.client._raise_if_cancelled()
+        origin = checked_origin(self.client.account_origin)
+        page = self.client._request("GET", origin + "/Setting/Info")
+        self._check_page(page)
+        text = page.content.decode("utf-8", "replace")
+        if not all(f'id="{key}"' in text for key in ("validateAuthDiv", "updateWithValidateDiv")):
+            raise ValueError("后台绑定页面结构已变化，请在官网核对，软件不会猜测验证步骤")
+        return {"origin": origin, "mode": "binding", "edit_type": FIELDS[field],
+                "cookies": session_cookies(self.client), "user_agent": self.client.UA}
+
+    def mobile_verification_context(self, value: str = "", *, old: bool = False) -> dict:
+        """Validate the observed official contract without sending SMS or saving data."""
+        from urllib.parse import urljoin, urlsplit
+        from mobile_verification import NEW_SMS, OLD_SMS, checked_origin, session_cookies
+
+        origin = checked_origin(self.client.account_origin)
+        if not old:
+            if not re.fullmatch(r"1[3-9]\d{9}", value.strip()):
+                raise ValueError("请输入正确的新手机号码")
+            verified = getattr(self.client, "_profile_verified", None)
+            if not verified or time.monotonic() >= verified[1]:
+                raise ValueError("请先验证原绑定身份，再获取新手机验证码")
+        page = self.client._request("GET", self.client.INFO_URL)
+        self._check_page(page)
+        html = page.content.decode("utf-8", "replace")
+        controls = ControlValues(html).values
+        if "bindTel" not in controls:
+            raise ValueError("无法确认手机绑定状态，请重新读取账号资料")
+        if old and not controls["bindTel"]:
+            raise ValueError("当前账号未绑定原手机，无需原手机验证码，请先验证身份")
+        scripts = re.findall(r"<script[^>]+src=[\"']([^\"']+)", html, re.I)
+        script_url = next((urljoin(self.client.INFO_URL, src) for src in scripts
+                           if urlsplit(urljoin(self.client.INFO_URL, src)).path.lower()
+                           == "/scripts/website.setting.info.js"), "")
+        if not script_url or urlsplit(script_url).netloc != urlsplit(origin).netloc:
+            raise ValueError("官方验证页面已变更，请到官网核对")
+        response = self.client._request("GET", script_url)
+        content = response.content.decode("utf-8-sig", "replace")
+        endpoint = OLD_SMS if old else NEW_SMS
+        if response.status_code != 200 or not all(term in content for term in
+                ("function buildCaptcha()", "pospal.captchaV2", "captchaVerifyParam", endpoint)):
+            raise ValueError("官方滑块接口无法确认，请到官网核对")
+        cookies = session_cookies(self.client)
+        if not cookies:
+            raise ValueError("登录会话不可用，请重新登录")
+        return {"origin": origin, "old": old, "tel": "" if old else value.strip(),
+                "cookies": cookies, "user_agent": self.client.UA}
+
     def send_code(self, target: str, value: str = "", *, old: bool = False) -> str:
         if target not in {"email", "mobileNO"}:
             raise ValueError("未知验证方式")

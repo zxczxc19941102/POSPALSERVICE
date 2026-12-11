@@ -48,6 +48,34 @@ class AccountProfileParserTests(unittest.TestCase):
         self.assertEqual(main.parse_account_profile(html)["bound_mobile"], "已绑定：001****0000")
         self.assertEqual(main.parse_account_profile('<ul><li><div><h1>店铺名称</h1></div><span><b>A</b> &amp; B</span></li></ul>')["store_name"], "A & B")
 
+    def test_basic_readback_uses_dynamic_shard_once_without_trial_lookup(self) -> None:
+        client = main.PospalClient()
+        self.addCleanup(client.session.close)
+        client.INFO_URL = 'https://beta82.pospal.cn/Setting/Info'
+        response = SimpleNamespace(content=profile_html().encode('utf-8'),
+                                   url=client.INFO_URL, status_code=200)
+        with patch.object(client, '_request', return_value=response) as request, \
+                patch.object(client, 'get_trial_availability') as trial:
+            info = client.get_basic_profile()
+        request.assert_called_once_with('GET', client.INFO_URL)
+        trial.assert_not_called()
+        self.assertEqual(set(info), {key for key, _ in main.ACCOUNT_PROFILE_FIELDS})
+        self.assertEqual(info['contact_phone'], '00123456789')
+
+    def test_basic_readback_rejects_expired_login_and_unexpected_page(self) -> None:
+        client = main.PospalClient()
+        self.addCleanup(client.session.close)
+        for url, status, html in (
+            ('https://beta.pospal.cn/account/signin', 200, profile_html()),
+            (client.INFO_URL, 403, profile_html()),
+            (client.INFO_URL, 200, '<html>unrecognized</html>'),
+        ):
+            with self.subTest(url=url, status=status), patch.object(
+                    client, '_request', return_value=SimpleNamespace(
+                        content=html.encode('utf-8'), url=url, status_code=status)):
+                with self.assertRaises(main.PospalError):
+                    client.get_basic_profile()
+
     def test_get_info_reuses_current_shard_get_and_existing_trial_flow(self) -> None:
         client = main.PospalClient()
         self.addCleanup(client.session.close)

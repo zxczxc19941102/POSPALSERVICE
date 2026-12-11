@@ -1,4 +1,4 @@
-"""Offline contracts and hidden real-Tk regression tests for the report workbench."""
+﻿"""Offline contracts and hidden real-Tk regression tests for the report workbench."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -230,7 +230,7 @@ class ReportUiTests(TestCase):
         return ReportPage(('商品名称','条码'),[ReportRow(('商品%d'%i,'00%d'%i)) for i in range(count)],100 if not complete else count,page_size=20,complete=complete)
 
     def test_layout_preserves_tabs_and_all_nine_grouped_modules(self) -> None:
-        self.assertEqual(len(self.frame.catalog_pane.tabs()),6)
+        self.assertEqual(len(self.frame.catalog_pane.tabs()),7)
         self.assertEqual(set(self.frame._report_widgets),set(SPECS))
         commands=[w['tree'].cget('yscrollcommand') for w in self.frame._report_widgets.values()]
         self.assertEqual(len(set(commands)),9)

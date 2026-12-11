@@ -4,9 +4,11 @@ from __future__ import annotations
 from dataclasses import replace
 from datetime import datetime, timedelta
 import math
+import time
 import tkinter as tk
 from tkinter import ttk
 
+from report_table_ui import EMPTY_REPORT_TEXT, ReportTable
 from reports import (CHANGE_TYPES, FLOW_TYPES, SPECS, TICKET_TYPES, ReportError,
                      ReportPage, ReportQuery, ReportReader, ReportRow)
 
@@ -52,17 +54,23 @@ class ReportsPanelMixin:
         if collapsed:
             self.account_details.configure(height=1)
         self.account_toggle_btn.configure(text="展开资料" if collapsed else "收起资料")
+        self.view_frame.pack_configure(pady=4 if collapsed else 10)
 
     def _toggle_account_details(self) -> None:
         self._report_auto_collapsed = False
         self._set_account_details_collapsed(not self._account_details_collapsed)
 
     def _report_tab_changed(self, _event: object = None) -> None:
-        reports_selected = self.catalog_pane.select() == str(self.reports_panel)
-        if reports_selected and not self._account_details_collapsed:
+        # A queued notebook event may outlive child widgets during shutdown.
+        if not self.account_details.winfo_exists():
+            return
+        # Reuse the reversible compact account header for both space-heavy pages.
+        needs_space = self.catalog_pane.select() in {str(self.reports_panel), str(self.miniapp_panel),
+                                                                   str(self.marketing_pane.master)}
+        if needs_space and not self._account_details_collapsed:
             self._set_account_details_collapsed(True)
             self._report_auto_collapsed = True
-        elif not reports_selected and self._report_auto_collapsed:
+        elif not needs_space and self._report_auto_collapsed:
             self._set_account_details_collapsed(False)
             self._report_auto_collapsed = False
 
@@ -104,7 +112,7 @@ class ReportsPanelMixin:
             entry = ttk.Entry(searchbar, textvariable=keyword)
             entry.grid(row=0, column=1, sticky="ew", padx=(6, 8))
             entry.bind("<Return>", lambda _e, k=kind: self._start_report_query(k))
-        button = ttk.Button(searchbar, text="查询" if kind != "tastes" else "获取口味", command=lambda k=kind: self._start_report_query(k))
+        button = ttk.Button(searchbar, text="查询" if kind != "tastes" else "获取口味", style="Primary.TButton", command=lambda k=kind: self._start_report_query(k))
         button.grid(row=0, column=2)
         widgets["query_button"] = button
         advanced = ttk.Frame(filters)
@@ -162,7 +170,7 @@ class ReportsPanelMixin:
         tablebox.grid(row=3, column=0, sticky="nsew")
         tablebox.rowconfigure(0, weight=1)
         tablebox.columnconfigure(0, weight=1)
-        tree = ttk.Treeview(tablebox, show="headings", selectmode="browse", height=8)
+        tree = ReportTable(tablebox)
         widgets["tree"] = tree
         ybar = ttk.Scrollbar(tablebox, orient="vertical", command=tree.yview)
         xbar = ttk.Scrollbar(tablebox, orient="horizontal", command=tree.xview)
@@ -361,26 +369,41 @@ class ReportsPanelMixin:
         result = self._report_states[kind].get("result")
         if result is None:
             return
+        render_token = object()
+        widgets["render_token"] = render_token
         tree = widgets["tree"]
         tree.delete(*tree.get_children())
         widgets["row_map"] = {}
         keys = tuple("c%d" % i for i in range(len(result.columns)))
         tree.configure(columns=keys)
-        for key, label in zip(keys, result.columns):
-            tree.heading(key, text=label)
-            tree.column(key, width=145 if "名称" in label or "时间" in label else 110, minwidth=70, anchor="w")
+        for index, (key, label) in enumerate(zip(keys, result.columns)):
+            options = result.column_options[index] if index < len(result.column_options) else {}
+            tree.heading(key, text=options.get("title", label))
+            tree.column(key, width=options.get("width", 145 if "\u540d\u79f0" in label or "\u65f6\u95f4" in label else 110),
+                        minwidth=50, anchor=options.get("anchor", "w"))
+        tree.prepare_columns()
+        tree.show_empty(EMPTY_REPORT_TEXT if not rows else "")
+        tree.yview_moveto(0)
         account = self._account_key()
         state = self._report_states[kind]
         def insert_batch(start: int = 0) -> None:
             self._report_jobs.pop(kind, None)
-            if not self._logged_in or self._account_key() != account or self._report_states[kind] is not state:
+            if (not self._logged_in or self._account_key() != account
+                    or self._report_states[kind] is not state or widgets.get("render_token") is not render_token):
                 return
-            for index in range(start, min(start + 150, len(rows))):
+            deadline = time.perf_counter() + .006
+            index = start
+            while index < len(rows):
                 iid = str(index)
-                tree.insert("", "end", iid=iid, values=rows[index].values)
+                tree.insert("", "end", iid=iid,
+                            values=rows[index].display_values or rows[index].values,
+                            cell_options=rows[index].cell_options)
                 widgets["row_map"][iid] = rows[index]
-            if start + 150 < len(rows):
-                self._report_jobs[kind] = self.after(1, lambda: insert_batch(start + 150))
+                index += 1
+                if index - start >= 30 or time.perf_counter() >= deadline:
+                    break
+            if index < len(rows):
+                self._report_jobs[kind] = self.after(1, lambda: insert_batch(index))
             elif kind == "business":
                 widgets["status"].set("已获取 %d 项营业指标" % len(rows))
             elif result.complete:
@@ -388,6 +411,8 @@ class ReportsPanelMixin:
             else:
                 widgets["status"].set("后台共 %d 条 · 本页 %d 条 · %d / %d 页" %
                                       (result.total, len(rows), result.page, max(1, math.ceil(result.total / result.page_size))))
+            if not rows:
+                widgets["status"].set(EMPTY_REPORT_TEXT)
         insert_batch()
 
     def _filter_report_stock(self) -> None:
@@ -398,7 +423,7 @@ class ReportsPanelMixin:
         keyword = self._report_widgets["stock"]["local_search"].get().strip().casefold()
         rows = [r for r in result.rows if not keyword or keyword in " ".join(r.search.values()).casefold()]
         self._render_report_rows("stock", rows)
-        if not result.complete and keyword:
+        if rows and not result.complete and keyword:
             self._report_widgets["stock"]["status"].set("仅筛选本页：%d 条；全量拼音搜索请先建立索引" % len(rows))
 
     def _report_load_options(self, kind: str) -> None:
@@ -516,6 +541,8 @@ class ReportsPanelMixin:
             self._report_states[kind] = {}
             widgets["tree"].delete(*widgets["tree"].get_children())
             widgets["tree"].configure(columns=())
+            widgets["tree"].show_empty("")
+            widgets["render_token"] = None
             widgets["row_map"] = {}
             widgets["summary"].set("")
             widgets["status"].set("尚未查询")

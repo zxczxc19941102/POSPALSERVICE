@@ -9,6 +9,13 @@
 - 禁止任何控制台输出：过程/结果/错误全部展示在 GUI
 """
 
+# Dispatch the isolated browser before importing Tk, reports and the main app.
+# Frozen helpers share this entrypoint and otherwise pay the full app import cost.
+import sys
+if __name__ == "__main__" and sys.argv[1:] == ["--mobile-verification"]:
+    from mobile_verification import worker_main
+    raise SystemExit(worker_main())
+
 import ctypes
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from decimal import Decimal, InvalidOperation
@@ -20,6 +27,7 @@ import sys
 import threading
 import time
 import tkinter as tk
+from ui_themes import PALETTES, ThemeManager
 from html.parser import HTMLParser
 from tkinter import messagebox, ttk
 from tkinter import font as tkfont
@@ -29,6 +37,7 @@ from miniapp import MiniAppReader, MiniAppReadError, MiniAppSnapshot
 from miniapp_ui import MiniAppPanelMixin
 from backend_ui import BackendPanelMixin
 from reports_ui import ReportsPanelMixin
+from marketing_ui import MarketingPanelMixin
 from reports import SPECS, ReportReader
 
 # ============================================================
@@ -82,6 +91,14 @@ SERVICE_NAMES = [
 ]
 
 
+def industry_other_option(first: str) -> tuple[str, str] | None:
+    """Return only an observed backend other option, never synthesize one."""
+    if first in NO_SECOND_LEVEL:
+        return None
+    return next(((text, value) for text, value in SECOND_LEVEL.get(first, [])
+                 if text in {"其它", "其他"}), None)
+
+
 def industry_display(first, second):
     """界面展示规则：一级行业--二级行业；二级文本含“批发”时展示去掉“批发”"""
     if not first:
@@ -96,6 +113,7 @@ def industry_display(first, second):
 # ============================================================
 
 CONFIG_DIR_NAME = "PospalIndustrySwitcher"
+CONFIG_LOCK = threading.RLock()
 
 
 def get_config_path():
@@ -105,25 +123,35 @@ def get_config_path():
 
 
 def load_config():
-    """读取本地配置；文件不存在或损坏时返回空字典"""
+    """\u8bfb\u53d6\u672c\u5730\u914d\u7f6e\uff1b\u6587\u4ef6\u4e0d\u5b58\u5728\u6216\u635f\u574f\u65f6\u8fd4\u56de\u7a7a\u5b57\u5178\u3002"""
     try:
-        with open(get_config_path(), "r", encoding="utf-8") as f:
-            data = json.load(f)
+        with CONFIG_LOCK:
+            with open(get_config_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
         return data if isinstance(data, dict) else {}
     except (OSError, ValueError):
         return {}
 
 
 def save_config(data):
-    """写入本地配置；返回 (绝对路径, 错误信息或 None)"""
+    """\u5199\u5165\u672c\u5730\u914d\u7f6e\uff1b\u8fd4\u56de (\u7edd\u5bf9\u8def\u5f84, \u9519\u8bef\u4fe1\u606f\u6216 None)\u3002"""
     path = get_config_path()
     try:
-        os.makedirs(os.path.dirname(path), exist_ok=True)
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
+        with CONFIG_LOCK:
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
         return path, None
     except OSError as exc:
-        return path, "配置文件保存失败：%s" % exc
+        return path, "\u914d\u7f6e\u6587\u4ef6\u4fdd\u5b58\u5931\u8d25\uff1a%s" % exc
+
+
+def update_config_values(values):
+    """Atomically merge UI preferences into the latest local configuration."""
+    with CONFIG_LOCK:
+        data = load_config()
+        data.update(values)
+        return save_config(data)
 
 
 # ============================================================
@@ -373,7 +401,7 @@ def _catalog_value(value: object) -> str:
 
 
 def normalize_product_row(row: dict[str, str]) -> dict[str, str]:
-    """??????????????????????"""
+    """\u8bfb\u53d6\u672c\u5730\u914d\u7f6e\uff1b\u6587\u4ef6\u4e0d\u5b58\u5728\u6216\u635f\u574f\u65f6\u8fd4\u56de\u7a7a\u5b57\u5178\u3002"""
     return {
         "product_id": _catalog_value(row.get("record_id")),
         "product_uid": _catalog_value(row.get("product_uid")),
@@ -938,6 +966,18 @@ class PospalClient:
         self.INFO_URL = self.account_origin + "/Setting/Info"
         self.UPDATE_URL = self.account_origin + "/Setting/UpdateStoreInfo"
         return str(data.get("msg") or "")
+
+    def get_basic_profile(self) -> dict[str, str]:
+        """Read only basic profile fields, without fetching trial or other modules."""
+        resp = self._request("GET", self.INFO_URL)
+        if "/account/signin" in str(resp.url).casefold():
+            raise PospalError("登录已失效，请重新登录")
+        if resp.status_code != 200:
+            raise PospalError("基本资料读取失败，请稍后重试")
+        info = parse_account_profile(resp.content.decode("utf-8", "replace"))
+        if not any(info.values()):
+            raise PospalError("基本资料未能读取，请确认登录状态后重试")
+        return info
 
     def get_info(self):
         """读取账号信息和服务状态，并只读核对当前账号的后台试用资格。"""
@@ -1649,7 +1689,7 @@ class LoginBar(ttk.Frame):
         pwd_entry = ttk.Entry(self.form, textvariable=self.pwd_var, width=14,
                               show="*")
         pwd_entry.pack(side="left", **pad)
-        self.login_btn = ttk.Button(self.form, text="登录", width=6,
+        self.login_btn = ttk.Button(self.form, text="登录", width=6, style="Primary.TButton",
                                     command=self._on_login)
         self.login_btn.pack(side="left", padx=(6, 0))
 
@@ -1765,7 +1805,7 @@ class LoginBar(ttk.Frame):
         ttk.Button(buttons, text="\u53d6\u6d88", command=dialog.destroy).pack(side="right")
         ttk.Button(
             buttons,
-            text="\u786e\u8ba4\u5220\u9664",
+            text="\u786e\u8ba4\u5220\u9664", style="Danger.TButton",
             command=lambda: (result.set(True), dialog.destroy()),
         ).pack(side="right", padx=(0, 8))
 
@@ -1929,7 +1969,7 @@ class LoginBar(ttk.Frame):
 # GUI：主界面
 # ============================================================
 
-class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
+class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
     def __init__(self, app):
         super().__init__(app)
         self.app = app
@@ -1979,6 +2019,14 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
         top.pack(fill="x", padx=12, pady=(10, 2))
         ttk.Label(top, text="银豹后台软件版",
                   font=(family, 12, "bold")).pack(side="left", anchor="w")
+        theme_box = ttk.Frame(top)
+        theme_box.pack(side="right", anchor="ne", padx=(12, 0))
+        ttk.Label(theme_box, text="皮肤").pack(side="left", padx=(0, 5))
+        self.theme_var = tk.StringVar(master=self, value=self.app.theme_manager.palette.label)
+        self.theme_selector = ttk.Combobox(theme_box, textvariable=self.theme_var, state="readonly",
+                                            width=12, values=self.app.theme_manager.labels)
+        self.theme_selector.pack(side="left")
+        self.theme_selector.bind("<<ComboboxSelected>>", self._on_theme_selected)
         self.login_bar = LoginBar(top, self.app,
                                   on_logged_in=self._on_logged_in,
                                   on_error=self._on_login_error,
@@ -2015,7 +2063,6 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
         self.account_toggle_btn = ttk.Button(grid, text="收起资料", width=10,
                                              command=self._toggle_account_details)
         self.account_toggle_btn.grid(row=2, column=2, padx=(16, 4), sticky="e")
-        ttk.Style(self).configure("Danger.TButton", foreground="#b71c1c")
 
         # ?????????????????????????????
         self.cfg_frame = ttk.Frame(acct)
@@ -2107,7 +2154,7 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
         self.second_cb = ttk.Combobox(self.edit_frame, textvariable=self.second_var,
                                       state="readonly", width=14)
         self.second_cb.grid(row=0, column=3, padx=2, pady=10)
-        self.save_btn = ttk.Button(self.edit_frame, text="保存",
+        self.save_btn = ttk.Button(self.edit_frame, text="保存", style="Primary.TButton",
                                    command=self._on_save)
         self.save_btn.grid(row=0, column=4, padx=(18, 2), pady=10)
         ttk.Button(self.edit_frame, text="取消",
@@ -2116,7 +2163,7 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
         # 状态条
         trial = ttk.Frame(self)
         trial.pack(fill="x", padx=12, pady=(2, 8))
-        self.trial_btn = ttk.Button(trial, text="升级试用30天",
+        self.trial_btn = ttk.Button(trial, text="升级试用30天", style="Primary.TButton",
                                     command=self._on_trial_upgrade)
         self.trial_btn.pack(side="left", anchor="n")
         self.trial_result_var = tk.StringVar(value="")
@@ -2127,20 +2174,40 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
                                      padx=(10, 0))
 
         # Each dataset gets the full available list height and its own scroll state.
-        self.catalog_pane = ttk.Notebook(self)
+        self.current_module_var = tk.StringVar(master=self, value="当前模块：商品资料")
+        self.catalog_pane = ttk.Notebook(self, style="Module.TNotebook")
         self.catalog_pane.pack(fill="both", expand=True, padx=12, pady=(0, 8))
         self._build_product_panel()
         self._build_customer_panel()
         self._build_promotion_panel()
         self._build_miniapp_panel()
+        self._build_marketing_panel()
         self._build_backend_panel()
         self._build_reports_panel()
+        self.catalog_pane.bind("<<NotebookTabChanged>>", self._update_current_module, add="+")
 
         self.status_var = tk.StringVar(value="就绪")
-        tk.Label(self, textvariable=self.status_var, relief="sunken",
-                 anchor="w", padx=8, pady=3).pack(side="bottom", fill="x")
+        self.status_bar = ttk.Frame(self)
+        self.status_bar.pack(side="bottom", fill="x", before=self.catalog_pane)
+        ttk.Label(self.status_bar, textvariable=self.current_module_var,
+                  style="ModuleTitle.TLabel", padding=(8, 0)).pack(side="right")
+        self.status_label = tk.Label(self.status_bar, textvariable=self.status_var, relief="sunken",
+                                    anchor="w", padx=8, pady=3)
+        self.status_label.pack(side="left", fill="x", expand=True)
+        self.app.theme_manager.on_persist_error = lambda message: self._set_status(message, error=True)
 
     # ---------------- 登录状态 ----------------
+
+    def _on_theme_selected(self, _event: tk.Event | None = None) -> None:
+        """Apply a local-only visual preference without resetting account state."""
+        error = self.app.theme_manager.choose(self.theme_var.get())
+        self.theme_var.set(self.app.theme_manager.palette.label)
+        self._set_status(error or f"已切换皮肤：{self.theme_var.get()}")
+
+    def _update_current_module(self, _event: tk.Event | None = None) -> None:
+        selected = self.catalog_pane.select()
+        if selected:
+            self.current_module_var.set("当前模块：" + self.catalog_pane.tab(selected, "text"))
 
     def _build_product_panel(self) -> None:
         """??????"""
@@ -2151,7 +2218,7 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
         ttk.Label(toolbar, text="\u641c\u7d22\uff1a").pack(side="left")
         entry = ttk.Entry(toolbar, textvariable=self.product_search_var); entry.pack(side="left", fill="x", expand=True, padx=(4, 6))
         entry.bind("<Return>", lambda _event: self._render_products())
-        self.product_fetch_btn = ttk.Button(toolbar, text="\u83b7\u53d6\u5546\u54c1", command=lambda: self._on_fetch_catalog("products")); self.product_fetch_btn.pack(side="left")
+        self.product_fetch_btn = ttk.Button(toolbar, text="\u83b7\u53d6\u5546\u54c1", style="Primary.TButton", command=lambda: self._on_fetch_catalog("products")); self.product_fetch_btn.pack(side="left")
         summary_bar = ttk.Frame(panel)
         summary_bar.grid(row=1, column=0, columnspan=2, sticky="ew", padx=8, pady=(0, 5))
         self.product_total_var = tk.StringVar(value="商品总数：请先登录")
@@ -2199,7 +2266,7 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
         entry.pack(side="left", fill="x", expand=True, padx=(4, 6))
         entry.bind("<Return>", lambda _event: self._render_customers())
         self.customer_fetch_btn = ttk.Button(
-            toolbar, text="获取会员", command=lambda: self._on_fetch_catalog("customers"))
+            toolbar, text="获取会员", style="Primary.TButton", command=lambda: self._on_fetch_catalog("customers"))
         self.customer_fetch_btn.pack(side="left")
         summary_bar = ttk.Frame(panel)
         summary_bar.grid(row=1, column=0, sticky="ew", padx=8, pady=(0, 5))
@@ -2241,7 +2308,7 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
         ttk.Label(toolbar, textvariable=self.promotion_total_var,
                   foreground="#087ca7", anchor="w").pack(side="left", fill="x", expand=True)
         self.promotion_fetch_btn = ttk.Button(
-            toolbar, text="获取促销", command=self._on_fetch_promotions)
+            toolbar, text="获取促销", style="Primary.TButton", command=self._on_fetch_promotions)
         self.promotion_fetch_btn.pack(side="right")
         self.promotion_tree = ttk.Treeview(
             panel, columns=("name", "type", "range", "start", "end", "status"),
@@ -2997,6 +3064,7 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
         self._set_locked(False)
         self.refresh(info, snippet)
         self._on_refresh_product_total()
+        self._warm_profile_browser()
         if message:
             self._set_status(message, error=error)
 
@@ -3284,7 +3352,7 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
     # ---------------- 行业编辑 ----------------
 
     def _on_first_changed(self):
-        """一级联动二级：显示 text、提交 value"""
+        """有后台其它选项时固定该项；其余类目保留原有处理。"""
         first = self.first_var.get()
         options = SECOND_LEVEL.get(first)
         if not options or first in NO_SECOND_LEVEL:
@@ -3293,6 +3361,11 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
             self.second_var.set("")
             return
         self._second_map = {text: value for text, value in options}
+        other = industry_other_option(first)
+        if other is not None:
+            self.second_cb.config(values=[other[0]], state="disabled")
+            self.second_var.set(other[0])
+            return
         self.second_cb.config(values=list(self._second_map.keys()),
                               state="readonly")
         current = self.info.get("second_industry", "")
@@ -3320,7 +3393,7 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
         self._sync_trial_button()
         self.view_frame.pack_forget()
         self.edit_frame.pack(fill="x", padx=10, pady=10)
-        self._set_status("编辑行业：选择一级后二级自动联动，保存后立即生效")
+        self._set_status("编辑行业：二级提供“其它/其他”时固定该项；保存后重新读取后台")
 
     def _exit_edit(self):
         if not self._editing:
@@ -3341,7 +3414,9 @@ class MainFrame(ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Fra
             self._set_status("请先登录后再修改行业", error=True)
             return
         first = self.first_var.get()
-        second_value = self._second_map.get(self.second_var.get(), "")
+        # Enforce the locked backend value at submission as well as in the UI.
+        other = industry_other_option(first)
+        second_value = other[1] if other is not None else self._second_map.get(self.second_var.get(), "")
         if not first:
             self._set_status("请先选择一级行业", error=True)
             return
@@ -3417,26 +3492,53 @@ class App(tk.Tk):
                 break
         self.option_add("*Font", "%s 10" % self.font_family)
 
-        try:
-            ttk.Style(self).theme_use("vista")
-        except tk.TclError:
-            pass
+        self.theme_manager = ThemeManager(self, load_config, save_config, self.font_family, update_config_values)
 
         self.async_runner = AsyncRunner(self, self._on_callback_error)
         self._client = None
         self._client_lock = threading.Lock()
         self.username = ""
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._exit_confirmation_active = False
+        self.bind_all("<Escape>", self._on_escape, add="+")
 
         # 启动即进入主界面：登录区在右上角，未登录则功能锁定
         self.main_frame = MainFrame(self)
         self.main_frame.pack(fill="both", expand=True)
+        self.theme_manager.apply(self.theme_manager.current)
         # mainloop 启动后再预热 TLS（仅建连不登录）
         if not silent_smoke:
             self.after(50, self._preheat)
 
     def _on_callback_error(self, exc):
         messagebox.showerror("程序错误", "发生意外错误：%s" % exc)
+
+    def _on_escape(self, event):
+        """Escape closes the active popup; the main window asks once."""
+        if self._exit_confirmation_active:
+            return "break"
+        try:
+            grabbed = self.grab_current()
+            window = (grabbed or event.widget).winfo_toplevel()
+            if window is not self:
+                command = window.protocol("WM_DELETE_WINDOW")
+                if command:
+                    self.tk.call(command)
+                else:
+                    window.destroy()
+                return "break"
+        except (tk.TclError, AttributeError):
+            # A combobox popdown or another handler may already have closed itself.
+            return "break"
+        self._exit_confirmation_active = True
+        try:
+            if messagebox.askyesno(
+                    "退出确认", "是否退出银豹后台软件版？未保存的编辑将丢失，正在执行的验证将停止。",
+                    parent=self, default="no"):
+                self._on_close()
+        finally:
+            self._exit_confirmation_active = False
+        return "break"
 
     def _on_close(self):
         """点右上角 X：先停轮询再销毁，避免定时器在关闭后报错"""
@@ -3445,6 +3547,8 @@ class App(tk.Tk):
         self.destroy()
 
     def destroy(self):
+        if hasattr(self, "main_frame"):
+            self.main_frame._cancel_mobile_verification()
         self.async_runner.stop()
         try:
             super().destroy()
@@ -3556,7 +3660,15 @@ def run_silent_self_test(report_path: str) -> int:
         complete()
         report["PASS_fast_product_total"] = frame._product_total == 12345 and not frame._products
         report["PASS_product_metrics"] = frame.product_metrics_var.get() == "库存总量：100.50，总进价：120.00，总售价：300.00"
-        report["PASS_catalog_tabs"] = len(frame.catalog_pane.tabs()) == 6
+        report["PASS_catalog_tabs"] = len(frame.catalog_pane.tabs()) == 7
+        original_pane = frame.catalog_pane
+        original_state = str(frame.trial_btn.cget("state"))
+        for key in PALETTES:
+            app.theme_manager.apply(key)
+            app.update()
+        report["PASS_skin_choices"] = len(app.theme_manager.labels) == len(PALETTES) and str(frame.theme_selector.cget("state")) == "readonly"
+        report["PASS_skin_preserves_state"] = frame.catalog_pane is original_pane and str(frame.trial_btn.cget("state")) == original_state
+        app.theme_manager.apply("blue")
         report["PASS_report_panels"] = len(frame._report_widgets) == 9
         report["PASS_report_read_allowlist"] = all(s.content in ReportReader.ALLOWED for s in SPECS.values())
         report["PASS_backend_panels"] = len(frame._management_widgets) == 4
@@ -3618,6 +3730,9 @@ def _prepare_silent_input() -> None:
 
 
 def main():
+    if sys.argv[1:] == ["--mobile-verification"]:
+        from mobile_verification import worker_main
+        raise SystemExit(worker_main())
     if len(sys.argv) == 3 and sys.argv[1] == "--silent-smoke":
         _prepare_silent_input()
         raise SystemExit(run_silent_self_test(sys.argv[2]))

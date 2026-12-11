@@ -8,6 +8,7 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from html.parser import HTMLParser
 import json
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import re
 import time
 from typing import Any, Callable, Iterator
@@ -79,6 +80,8 @@ class ReportRow:
     uid: str = ""
     sections: list[dict] = field(default_factory=list)
     search: dict[str, str] = field(default_factory=dict)
+    display_values: tuple[str, ...] = ()
+    cell_options: tuple[dict, ...] = ()
 
 
 @dataclass
@@ -92,6 +95,7 @@ class ReportPage:
     page: int = 1
     page_size: int = 50
     complete: bool = False
+    column_options: tuple[dict, ...] = ()
 
 
 @dataclass
@@ -181,25 +185,145 @@ def span(cell: HtmlNode) -> int:
         return 1
 
 
+def display_text(node: HtmlNode, *, multiline: bool = True) -> str:
+    """Read what the website displays, excluding hidden controls and hover help.
+
+    Do not change HtmlNode.text: the permission reader also uses the DOM parser
+    and intentionally reads controls that are hidden by the website.
+    """
+    def collect(item: HtmlNode) -> str:
+        classes = set(item.attrs.get("class", "").lower().split())
+        style = re.sub(r"\s+", "", item.attrs.get("style", "").lower())
+        if (item.tag in {"script", "style", "button", "input", "select", "textarea"}
+                or "hidden" in item.attrs or item.attrs.get("aria-hidden") == "true"
+                or classes & {"nodis", "hide", "hidden", "tipinfocontainer"}
+                or any(x.startswith("help-tip") for x in classes)
+                or "display:none" in style or "visibility:hidden" in style):
+            return ""
+        if item.tag == "br":
+            return "\n"
+        output = ""
+        for child in item.children:
+            if isinstance(child, str):
+                output += re.sub(r"\s+", " ", child)
+            else:
+                content = collect(child)
+                if content:
+                    output += ("\n" + content + "\n") if child.tag in {"div", "p", "tr", "li"} else content
+        return output
+    lines = [" ".join(line.split()) for line in collect(node).split("\n")]
+    text = "\n".join(line for line in lines if line)
+    return text if multiline else " ".join(text.split())
+
+
+def report_cell_options(cell: HtmlNode) -> dict:
+    """Use observed website widths/alignment, not the old uniform 110px cells."""
+    style = cell.attrs.get("style", "")
+    match = re.search(r"(?:^|;)\s*(?:min-)?width\s*:\s*([0-9]+)px", style, re.I)
+    try:
+        width = int(cell.attrs.get("width", "") or (match.group(1) if match else 110))
+    except ValueError:
+        width = 110
+    classes = cell.attrs.get("class", "").lower()
+    anchor = "e" if "tdalignright" in classes or re.search(r"text-align\s*:\s*right", style) else (
+        "center" if "tdaligncenter" in classes or re.search(r"text-align\s*:\s*center", style) else "w")
+    return {"width": min(800, max(50, width)), "anchor": anchor,
+            "classes": tuple(classes.split())}
+
+
 def readable_summary(html: str) -> str:
-    """Keep backend summary text, excluding executable/interactive markup."""
-    return Fragment(html).root.text()
+    """Keep visible backend summary values, never flatten hidden tooltip text."""
+    return display_text(Fragment(html).root, multiline=False)
 
 
-def parse_table(html: str, kind: str) -> tuple[tuple[str, ...], list[ReportRow]]:
+def fill_website_percentages(fragment: Fragment, kind: str, summary_html: str, summary: dict) -> None:
+    """Mirror the two observed frontend percentage fills; never guess a source.
+
+    ProductSale uses summaryView .totalAmount/.totalProductNum. SaleDetails uses
+    row data-json.totalAmount and the summary response totalAmount. The official
+    script shows '-%' for a zero denominator, not a synthetic 0.00%.
+    """
+    if kind not in {"product_sales", "sales_lines"}:
+        return
+
+    def number(value: Any) -> Decimal | None:
+        try:
+            result = Decimal(str(value).strip())
+            return result if result.is_finite() else None
+        except (InvalidOperation, ValueError):
+            return None
+
+    def percent(numerator: Any, denominator: Any) -> str | None:
+        n, d = number(numerator), number(denominator)
+        if n is None or d is None:
+            return None
+        if not d:
+            return "-%"
+        try:
+            # The official script parses floats before toFixed(2). Keep its binary
+            # rounding as well, instead of silently changing report percentages.
+            value = Decimal.from_float(float(n) * 100 / float(d))
+            return str(value.quantize(Decimal(".01"), rounding=ROUND_HALF_UP)) + "%"
+        except InvalidOperation:
+            return None
+
+    summary_root = Fragment(summary_html).root
+    totals = {}
+    for tag in ("span", "label", "b", "strong", "div"):
+        for node in summary_root.walk(tag):
+            for key in {"totalAmount", "totalProductNum"} & set(node.attrs.get("class", "").split()):
+                totals[key] = display_text(node, multiline=False)
+    for row in fragment.rows():
+        row_cells = cells(row)
+        if kind == "product_sales":
+            by_class = {name: c for c in row_cells for name in c.attrs.get("class", "").split()}
+            for target, source, total in (("amountPercent", "amount", "totalAmount"),
+                                          ("productNumPercent", "productNum", "totalProductNum")):
+                if target not in by_class or source not in by_class or total not in totals:
+                    continue
+                cell = by_class[target]
+                if display_text(cell):
+                    continue
+                source_cell = by_class[source]
+                spans = list(source_cell.walk("span")) if source == "productNum" else []
+                value = display_text(spans[0] if spans else source_cell, multiline=False)
+                formatted = percent(value, totals[total])
+                if formatted is not None:
+                    cell.children = [formatted]
+        elif row.attrs.get("data-json"):
+            try:
+                data = json.loads(row.attrs["data-json"])
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(data, dict):
+                continue
+            for cell in row_cells:
+                if cell.attrs.get("col-key") == "totalAmountPercent" and not display_text(cell):
+                    formatted = percent(data.get("totalAmount"), summary.get("totalAmount"))
+                    if formatted is not None:
+                        cell.children = [formatted]
+
+
+def parse_table(html: str, kind: str, *, column_options: list[dict] | None = None,
+                summary_html: str = "", summary_data: dict | None = None) -> tuple[tuple[str, ...], list[ReportRow]]:
     """Map real TH labels and associate ticket item rows with their owning ticket."""
     fragment = Fragment(html)
+    fill_website_percentages(fragment, kind, summary_html, summary_data or {})
     source_rows = fragment.rows()
     heading_rows = [r for r in source_rows if any(c.tag == "th" for c in cells(r))]
     if not heading_rows:
-        if not source_rows or any(x in fragment.root.text() for x in ("暂无", "没有", "无数据")):
+        if not source_rows or "\u672a\u67e5\u8be2\u5230\u7b26\u5408\u6761\u4ef6\u7684\u8bb0\u5f55" in fragment.root.text() or any(x in fragment.root.text() for x in ("暂无", "没有", "无数据")):
             return (), []
         raise ReportError("后台列表缺少表头，请在官网核对权限或页面是否已更新")
-    headings = [c.text() for c in cells(max(heading_rows, key=lambda r: len(cells(r))))]
+    header_cells = cells(max(heading_rows, key=lambda r: len(cells(r))))
+    headings = [display_text(c, multiline=False) for c in header_cells]
     if kind == "business" and headings and not headings[0]:
         headings[0] = "指标"
     indices = [i for i, text in enumerate(headings) if text and text not in {"操作", "全选"}]
     columns = tuple(headings[i] for i in indices)
+    if column_options is not None:
+        column_options.extend(dict(report_cell_options(header_cells[i]),
+                                   title=display_text(header_cells[i], multiline=False)) for i in indices)
     output: list[ReportRow] = []
     owner: ReportRow | None = None
     ticket_owners: dict[str, ReportRow] = {}
@@ -208,6 +332,8 @@ def parse_table(html: str, kind: str) -> tuple[tuple[str, ...], list[ReportRow]]
         if not row_cells or any(c.tag == "th" for c in row_cells):
             continue
         classes = row.attrs.get("class", "").split()
+        if "noRecord" in classes:
+            continue
         if kind == "tickets" and "ticketItemRow" in classes:
             key = next((x[3:] for x in classes if x.startswith("sn_")), "")
             target = ticket_owners.get(key) if key else owner
@@ -228,15 +354,24 @@ def parse_table(html: str, kind: str) -> tuple[tuple[str, ...], list[ReportRow]]
         if len(row_cells) == 1 and span(row_cells[0]) > 1:
             continue
         expanded: list[str] = []
+        displayed: list[str] = []
+        formats: list[dict] = []
         for cell in row_cells:
-            expanded.extend([cell.text()] + [""] * (span(cell) - 1))
+            expanded.extend([display_text(cell, multiline=False)] + [""] * (span(cell) - 1))
+            displayed.extend([display_text(cell)] + [""] * (span(cell) - 1))
+            formats.extend([report_cell_options(cell)] * span(cell))
         if len(expanded) < len(headings):
-            expanded += [""] * (len(headings) - len(expanded))
+            missing = len(headings) - len(expanded)
+            expanded += [""] * missing
+            displayed += [""] * missing
+            formats += [{} for _ in range(missing)]
         values = tuple(expanded[i] or "-" for i in indices)
-        if not any(v != "-" for v in values):
+        if not any(v != "-" for v in values) and not any(displayed[i] for i in indices):
             continue
         uid = row.attrs.get("data", "")
         result = ReportRow(values, uid, [{"title": "基本信息", "fields": list(zip(columns, values))}])
+        result.display_values = tuple(displayed[i] for i in indices)
+        result.cell_options = tuple(formats[i] for i in indices)
         if kind == "stock":
             mapping = dict(zip(columns, values))
             result.search = {"name": mapping.get("商品名称", ""), "barcode": mapping.get("条码", ""), "pinyin": mapping.get("拼音码", "")}
@@ -377,7 +512,10 @@ class ReportReader:
         html = data.get("contentView") if spec.summary else data.get("view", data.get("mainTableView"))
         if not isinstance(html, str):
             raise ReportError("后台查询结构发生变化，未返回列表")
-        columns, rows = parse_table(html, kind)
+        column_options: list[dict] = []
+        summary_html = str(summary_data.get("summaryView") or data.get("summaryView") or "")
+        columns, rows = parse_table(html, kind, column_options=column_options,
+                                    summary_html=summary_html, summary_data=summary_data)
         total: int = len(rows)
         if spec.summary:
             try:
@@ -391,8 +529,9 @@ class ReportReader:
                 raise ReportError("后台未遵循分页大小，请在官网核对")
             if not rows and (page - 1) * page_size < total:
                 raise ReportError("后台返回空页但总数非零，请刷新查询或核对权限")
-        summary = readable_summary(str(summary_data.get("summaryView") or data.get("summaryView") or ""))
-        return ReportPage(columns, rows, total, summary, page, page_size, not bool(spec.summary))
+        summary = readable_summary(summary_html)
+        return ReportPage(columns, rows, total, summary, page, page_size, not bool(spec.summary),
+                          tuple(column_options))
 
     def stock_all(self, query: ReportQuery, progress: Callable[[str], None] | None = None) -> ReportPage:
         """Explicit full inventory index; incomplete or repeated pages never masquerade as all."""

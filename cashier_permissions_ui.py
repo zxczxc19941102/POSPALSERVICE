@@ -2,7 +2,7 @@
 from __future__ import annotations
 from copy import deepcopy
 import tkinter as tk
-from tkinter import messagebox, ttk
+from tkinter import font as tkfont, messagebox, ttk
 from typing import Any
 from cashier_permissions import CashierPermissionService, PermissionDocument, PermissionError, PermissionOption, RANGE_LABELS
 
@@ -20,6 +20,7 @@ class PermissionWindow:
         self._frozen_controls: dict[tk.Widget, str] = {}
         self._permission_controls: list[tuple[ttk.Checkbutton, PermissionOption]] = []
         self._group_controls: list[tuple[ttk.Button, list[PermissionOption]]] = []
+        self._range_controls: dict[str, ttk.Button] = {}
         self.children: list[tk.Toplevel] = []
         self.vars: dict[str, tk.BooleanVar] = {}
         self.param_vars: dict[str, tk.StringVar] = {}
@@ -49,11 +50,13 @@ class PermissionWindow:
         ttk.Label(left, text="权限分类", font=("Microsoft YaHei UI", 10, "bold")).pack(anchor="w", pady=(0, 8))
         self.navigation = ttk.Treeview(left, columns=("count",), show="tree headings", selectmode="browse", height=14)
         self.navigation.heading("count", text="项目")
-        self.navigation.column("count", width=54, minwidth=40, stretch=False, anchor="e")
+        self.navigation.column("count", width=84, minwidth=84, stretch=False, anchor="center")
         self.navigation.heading("#0", text="分类")
         self.navigation.column("#0", width=108, minwidth=96, stretch=False)
         self.navigation.pack(fill="both", expand=True)
         self.navigation.bind("<<TreeviewSelect>>", self._category_changed)
+        self.navigation.bind("<<ThemeChanged>>", self._fit_navigation_columns, add="+")
+        self._fit_navigation_columns()
         right = ttk.Frame(content)
         right.grid(row=0, column=1, sticky="nsew")
         self.search = tk.StringVar(master=self.window, value="")
@@ -105,7 +108,7 @@ class PermissionWindow:
         bottom.pack(fill="x")
         self.summary = tk.StringVar(master=self.window, value="尚未读取")
         ttk.Label(bottom, textvariable=self.summary, foreground="#315e89").pack(side="left")
-        self.save_btn = ttk.Button(bottom, text="写入保存", command=self.save, state="disabled")
+        self.save_btn = ttk.Button(bottom, text="写入保存", style="Primary.TButton", command=self.save, state="disabled")
         self.save_btn.pack(side="right")
         ttk.Button(bottom, text="关闭", command=self.close).pack(side="right", padx=8)
         self.preview_btn = ttk.Button(bottom, text="查看修改清单", command=self.preview)
@@ -181,6 +184,7 @@ class PermissionWindow:
             if widget.winfo_exists():
                 enabled = not self.busy and any(self.doc.editable(option) for option in options)
                 widget.configure(state="normal" if enabled else "disabled")
+        self._sync_range_controls()
         enabled = not self.busy and self.doc.category_editable(self.category)
         for widget in (self.all_btn, self.none_btn):
             widget.configure(state="normal" if enabled else "disabled")
@@ -289,6 +293,24 @@ class PermissionWindow:
             self.canvas.yview_scroll(-int(event.delta / 120), "units")
         return None
 
+    def _fit_navigation_columns(self, _event: tk.Event | None = None) -> None:
+        """Reserve space for full counts and labels at the current font/DPI."""
+        style = ttk.Style(self.window)
+        name = str(self.navigation.cget("style") or "Treeview")
+        font = tkfont.Font(root=self.window, font=style.lookup(name, "font") or "TkDefaultFont")
+        heading_font = tkfont.Font(root=self.window, font=style.lookup(name + ".Heading", "font") or "TkHeadingFont")
+        items = self.navigation.get_children()
+        # Tree cells need room for the indentation/indicator in addition to text;
+        # count cells need padding even when both sides contain three digits.
+        scale = max(1.0, float(self.window.tk.call("tk", "scaling")) / (96 / 72))
+        padding = round(24 * scale)
+        count_width = max(84, heading_font.measure("项目") + padding,
+                          *(font.measure(str(self.navigation.set(item, "count"))) + padding for item in items))
+        label_width = max(108, heading_font.measure("分类") + padding,
+                          *(font.measure(str(self.navigation.item(item, "text"))) + round(32 * scale) for item in items))
+        self.navigation.column("count", width=count_width, minwidth=count_width)
+        self.navigation.column("#0", width=label_width, minwidth=label_width)
+
     def _summary(self) -> None:
         if self.doc:
             total = len(self.doc.selected)
@@ -298,6 +320,7 @@ class PermissionWindow:
                 count = sum(bool(self.doc.selected.get(k)) for k in options)
                 if self.navigation.exists(category):
                     self.navigation.set(category, "count", f"{count}/{len(options)}")
+            self._fit_navigation_columns()
 
     def _parameter(self, key: str) -> None:
         if self.doc and not self.busy:
@@ -345,6 +368,7 @@ class PermissionWindow:
             child.destroy()
         self._permission_controls.clear()
         self._group_controls.clear()
+        self._range_controls.clear()
         if not self.doc:
             return
         doc = self.doc
@@ -461,6 +485,8 @@ class PermissionWindow:
     def _set_setting(self, key: str) -> None:
         if self.doc and not self.busy:
             self.doc.settings[key] = self.setting_vars[key].get()
+            if key == "limitProductAuth":
+                self._sync_range_controls()
             if key == "allowMyShopLoginAuth":
                 self._sync_permission_controls()
                 self.notice.set("已禁止登录我的店铺，下方权限已锁定，保留原勾选状态" if not self.doc.category_editable("myShop")
@@ -473,16 +499,31 @@ class PermissionWindow:
         ttk.Label(row, text=RANGE_LABELS[key], width=20).pack(side="left")
         count = len(self.doc.ranges.get(key, []))
         unavailable = key in self.doc.unavailable_ranges
-        ttk.Button(row, text="后台未返回可核对范围" if unavailable else f"选择范围 · 已选 {count} 项",
-                   command=lambda: self._choose_range(key),
-                   state="disabled" if self.doc.locked or unavailable else "normal").pack(side="left")
+        button = ttk.Button(row, text="后台未返回可核对范围" if unavailable else f"选择范围 · 已选 {count} 项",
+                            command=lambda: self._choose_range(key))
+        button.pack(side="left")
+        self._range_controls[key] = button
+        self._sync_range_controls()
         ttk.Label(parent, text=hint, foreground="#6b7785", wraplength=650).pack(anchor="w", padx=(0, 0), pady=(0, 5))
 
+    def _range_editable(self, key: str) -> bool:
+        """Unlimited product access preserves, but must not edit, stored categories."""
+        return bool(self.doc and not self.busy and not self.doc.locked
+                    and key not in self.doc.unavailable_ranges
+                    and (key != "CashierProductAuths" or self.doc.settings.get("limitProductAuth") == "1"))
+
+    def _sync_range_controls(self) -> None:
+        for key, button in self._range_controls.items():
+            if button.winfo_exists():
+                button.configure(state="normal" if self._range_editable(key) else "disabled")
+
     def _choose_range(self, key: str) -> None:
-        if self.busy or not self.doc or self.doc.locked:
+        if not self.doc:
             return
         if key in self.doc.unavailable_ranges:
             self.notice.set(f"{RANGE_LABELS[key]}当前后台未返回可核对字段，暂不支持修改")
+            return
+        if not self._range_editable(key):
             return
         window = tk.Toplevel(self.window)
         window.withdraw()
@@ -534,7 +575,7 @@ class PermissionWindow:
         ttk.Button(buttons, text="全选", command=all_values).pack(side="left")
         ttk.Button(buttons, text="清空", command=lambda: (selected.clear(), render())).pack(side="left", padx=6)
         def apply() -> None:
-            if self.valid(range_token) and not self.busy and self.doc is range_document:
+            if self.valid(range_token) and self._range_editable(key) and self.doc is range_document:
                 self.doc.ranges[key] = sorted(selected)
                 self._render(); self._summary()
             window.destroy()
@@ -607,7 +648,7 @@ class PermissionWindow:
                     self.notice.set("权限已重新读取或修改，请重新预览并确认后保存")
                     return
                 self._commit(snapshot)
-            ttk.Button(bottom, text="确认写入后台", command=commit).pack(side="right")
+            ttk.Button(bottom, text="确认写入后台", style="Primary.TButton", command=commit).pack(side="right")
         ttk.Button(bottom, text="取消" if confirm else "关闭", command=window.destroy).pack(side="right", padx=8)
         self._place_subwindow(window, 700, 540)
 

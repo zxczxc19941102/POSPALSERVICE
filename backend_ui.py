@@ -1,13 +1,15 @@
 """Small incremental panels for backend lists and account-profile editing."""
 from __future__ import annotations
 
-import time
 import tkinter as tk
 from tkinter import messagebox, ttk
 from typing import Callable
 
 from management import COLUMNS, TITLES, ManagementReader
 from profile_edit import ProfileWriter
+from profile_binding import BINDING_SAVED
+from binding_preload import WarmProfileVerification, binding_snapshot
+from mobile_verification import MobileVerification, checked_origin, session_cookies
 from cashier_permissions_ui import CashierPermissionsMixin
 
 
@@ -15,6 +17,8 @@ class BackendPanelMixin(CashierPermissionsMixin):
     """Reuse the host Session, async queue, account generation and child placement."""
 
     def _build_backend_panel(self) -> None:
+        self._profile_browser: MobileVerification | None = None
+        self._profile_preloaded: WarmProfileVerification | None = None
         self._management_tokens: dict[str, object] = {}
         self._management_rows: dict[str, list[dict]] = {}
         self._management_widgets: dict[str, dict] = {}
@@ -31,7 +35,7 @@ class BackendPanelMixin(CashierPermissionsMixin):
             self.backend_pane.add(page, text=title)
             toolbar = ttk.Frame(page, padding=(0, 6))
             toolbar.pack(fill="x")
-            button = ttk.Button(toolbar, text="获取" + title, command=lambda k=kind: self._fetch_management(k))
+            button = ttk.Button(toolbar, text="获取" + title, style="Primary.TButton", command=lambda k=kind: self._fetch_management(k))
             button.pack(side="left")
             if kind == "cashiers":
                 ttk.Button(toolbar, text="设置收银员权限", command=self._open_cashier_permissions).pack(side="left", padx=(8, 0))
@@ -174,6 +178,7 @@ class BackendPanelMixin(CashierPermissionsMixin):
         if not hasattr(self, "_management_widgets"):
             return
         self._stop_backend_work()
+        self._clear_marketing_data()
         self._management_rows.clear()
         self._profile_code_times.clear()
         for widgets in self._management_widgets.values():
@@ -187,6 +192,8 @@ class BackendPanelMixin(CashierPermissionsMixin):
         self._profile_windows.clear()
 
     def _stop_backend_work(self) -> None:
+        self._stop_marketing_pages()
+        self._cancel_mobile_verification()
         self._stop_cashier_permissions()
         self._management_tokens.clear()
         for kind in list(self._management_jobs):
@@ -200,14 +207,177 @@ class BackendPanelMixin(CashierPermissionsMixin):
                 window.destroy()
         self._profile_windows.clear()
 
+    def _cancel_mobile_verification(self) -> None:
+        """Close the active backend child window on stop/logout/account switch."""
+        prepared = getattr(self, "_profile_preloaded", None)
+        self._profile_preloaded = None
+        if prepared is not None:
+            prepared.cancel()
+        verification = getattr(self, "_profile_browser", None)
+        self._profile_browser = None
+        if verification is not None:
+            verification.cancel()
+
+    def _refresh_basic_profile(self, info: dict[str, str]) -> None:
+        """Apply a binding readback without changing account or catalog state."""
+        for key, var in self.profile_vars.items():
+            if key in info:
+                self.info[key] = info[key]
+                var.set(str(info[key] or "未读取"))
+
+    def _open_binding_editor(self, field: str) -> None:
+        """Open the real account binding page immediately in an authenticated WebView."""
+        if (self._profile_browser is not None or self._profile_windows or self._profile_token is not None
+                or self._busy or self._refresh_token is not None or self._trial_token is not None):
+            self._set_status("请先完成或关闭当前编辑、刷新或验证窗口", error=True)
+            return
+        account, client = self._account_key(), self.app.get_client()
+        # Use settled geometry; draining all pending layout work here stalls clicks.
+        root = self.winfo_toplevel()
+        bounds = self._profile_browser_bounds(root, 780, 660)
+        try:
+            # This only copies the current authenticated origin/cookies; no sync HTTP call.
+            context = binding_snapshot(client, field)
+            context["path"] = "/Setting/Info?editType=" + context["edit_type"]
+            context["native_direct"] = True
+        except Exception:
+            self._set_status("当前登录会话无法确认，请重新登录", error=True)
+            return
+        self._start_profile_browser(self._take_profile_browser(context, bounds, root.winfo_id()), context,
+                                    account, client, field)
+
+    def _open_profile_direct(self, field: str) -> None:
+        """Open the account's official Settings/Info page, not a local fake editor."""
+        if (self._profile_browser is not None or self._profile_windows or self._profile_token is not None
+                or self._busy or self._refresh_token is not None or self._trial_token is not None):
+            self._set_status("请先完成或关闭当前编辑、刷新或验证窗口", error=True)
+            return
+        account, client = self._account_key(), self.app.get_client()
+        # Use settled geometry; draining all pending layout work here stalls clicks.
+        root = self.winfo_toplevel()
+        bounds = self._profile_browser_bounds(root, 980, 720)
+        try:
+            context = {"origin": checked_origin(client.account_origin), "mode": "profile",
+                       "path": "/Setting/Info", "cookies": session_cookies(client),
+                       "user_agent": client.UA, "native_direct": True}
+            if not context["cookies"]:
+                raise ValueError("缺少登录会话")
+        except Exception:
+            self._set_status("当前登录会话无法确认，请重新登录", error=True)
+            return
+        self._start_profile_browser(self._take_profile_browser(context, bounds, root.winfo_id()), context,
+                                    account, client, field)
+
+    def _warm_profile_browser(self) -> None:
+        """Warm one hidden, read-only official page after login or a window close."""
+        if (not self._logged_in or self._global_stopped or self._profile_browser is not None
+                or self._profile_preloaded is not None):
+            return
+        try:
+            client = self.app.get_client()
+            context = {"origin": checked_origin(client.account_origin), "mode": "profile",
+                       "path": "/Setting/Info", "cookies": session_cookies(client),
+                       "user_agent": client.UA, "native_direct": True}
+            if not context["cookies"]:
+                return
+            root = self.winfo_toplevel()
+            browser = WarmProfileVerification(self._profile_browser_bounds(root, 980, 720),
+                                               root.winfo_id())
+            self._profile_preloaded = browser
+            browser.preload(context)
+        except Exception:
+            # Prewarming is optional; a click can always start a fresh owned helper.
+            self._profile_preloaded = None
+
+    def _take_profile_browser(self, context: dict, bounds: tuple[int, int, int, int],
+                              owner: int) -> MobileVerification:
+        """Claim a warm engine immediately, including one still downloading page assets."""
+        browser = self._profile_preloaded
+        self._profile_preloaded = None
+        if browser is not None:
+            if browser.reusable(context):
+                browser.bounds, browser.owner = bounds, owner
+                return browser
+            browser.cancel()
+        return MobileVerification(bounds, owner)
+
+    @staticmethod
+    def _profile_browser_bounds(root: tk.Misc, width: int, height: int) -> tuple[int, int, int, int]:
+        """Center the child window over the current main window."""
+        x = max(0, root.winfo_rootx() + (root.winfo_width() - width) // 2)
+        y = max(0, root.winfo_rooty() + (root.winfo_height() - height) // 2)
+        return x, y, width, height
+
+    def _start_profile_browser(self, verification: MobileVerification, context: dict,
+                               account: str, client: object, field: str) -> None:
+        """Start WebView and scoped profile readback on the existing async worker."""
+        token = object()
+        self._profile_token, self._profile_browser, self._busy = token, verification, True
+        self._sync_trial_button()
+        label = {"bound_mobile": "绑定手机", "bound_email": "绑定邮箱",
+                 "contact_address": "联系地址"}.get(field, "后台资料")
+        self._set_status("正在打开后台%s直链…" % label)
+
+        def work() -> dict:
+            outcome = ""
+            run_error = False
+            try:
+                outcome = verification.run(context)
+            except Exception:
+                if self._profile_token is not token or not self._logged_in or self._account_key() != account:
+                    return {}
+                run_error = True
+            client._raise_if_cancelled()
+            if (self._profile_token is not token or not self._logged_in
+                    or self._account_key() != account):
+                return {}
+            try:
+                info = client.get_basic_profile()
+            except Exception:
+                if context.get("mode") == "binding" and outcome == BINDING_SAVED:
+                    return {"info": None, "message": "\u540e\u53f0\u5df2\u63a5\u53d7\u7ed1\u5b9a\u4fdd\u5b58\uff0c\u8d44\u6599\u5237\u65b0\u5931\u8d25\uff0c\u8bf7\u5237\u65b0\u6838\u5bf9", "error": True}
+                return {"info": None, "message": "\u540e\u53f0\u9875\u9762\u5df2\u5173\u95ed\uff0c\u4f46\u57fa\u672c\u8d44\u6599\u5237\u65b0\u5931\u8d25\uff0c\u8bf7\u7a0d\u540e\u91cd\u8bd5", "error": True}
+            if run_error and context.get("mode") == "binding":
+                return {"info": info, "message": "\u540e\u53f0\u7ed1\u5b9a\u7ed3\u679c\u672a\u80fd\u786e\u8ba4\uff0c\u57fa\u672c\u8d44\u6599\u5df2\u5237\u65b0\uff0c\u8bf7\u6838\u5bf9\u540e\u53f0\u72b6\u6001", "error": True}
+            if context.get("mode") == "binding" and outcome == BINDING_SAVED:
+                message = "后台已确认绑定保存，基本资料已刷新"
+            elif field == "contact_address":
+                message = "后台联系地址页面已关闭，基本资料已刷新"
+            else:
+                message = "后台绑定页面已关闭，基本资料已刷新"
+            return {"info": info, "message": message, "error": False}
+
+        def done(result: dict | Exception, failed: bool = False) -> None:
+            if self._profile_token is not token or not self._logged_in or self._account_key() != account:
+                return
+            self._profile_token = None
+            self._profile_browser = None
+            self._busy = False
+            self._sync_trial_button()
+            if isinstance(result, dict) and not failed:
+                if result.get("info") is not None:
+                    self._refresh_basic_profile(result["info"])
+                self._set_status(result["message"], error=result.get("error", False))
+                self._warm_profile_browser()
+            else:
+                self._set_status("后台页面无法打开，请检查登录状态或稍后重试", error=True)
+
+        self.app.async_runner.submit(work, lambda result: done(result), lambda exc: done(exc, True))
+
     def _open_profile_editor(self, field: str) -> None:
         if not self._logged_in:
             self._set_status("请先登录", error=True)
             return
+        if field in {"bound_mobile", "bound_email"}:
+            self._open_binding_editor(field)
+            return
         if field == "profile_industry":
             self._enter_edit()
             return
-        if self._profile_windows:
+        if field == "contact_address":
+            self._open_profile_direct(field)
+            return
+        if self._profile_windows or self._profile_browser is not None:
             self._set_status("请先完成或关闭当前资料编辑窗口", error=True)
             return
         title = {"store_name": "店铺名称", "contact_phone": "联系电话", "bound_mobile": "绑定手机", "bound_email": "绑定邮箱", "contact_address": "联系地址"}[field]
@@ -215,7 +385,7 @@ class BackendPanelMixin(CashierPermissionsMixin):
         window = tk.Toplevel(self)
         window.title("编辑" + title)
         self._profile_windows.append(window)
-        self._place_child_window(window, 650, 480 if field in {"bound_email", "bound_mobile", "contact_address"} else 260)
+        self._place_child_window(window, 650, 260)
         box = ttk.Frame(window, padding=16)
         box.pack(fill="both", expand=True)
         box.columnconfigure(1, weight=1)
@@ -233,20 +403,7 @@ class BackendPanelMixin(CashierPermissionsMixin):
 
         initial = self.profile_vars[field].get()
         entry("value", "新" + title if field != "contact_address" else "详细地址", initial if field in {"store_name", "contact_phone"} and initial not in {"-", "未读取"} else "")
-        method = tk.StringVar(master=window, value="mobileNO" if field == "bound_mobile" else "email")
-        if field in {"bound_mobile", "bound_email"}:
-            entry("password", "账号密码", secret=True)
-            ttk.Label(box, text="原绑定验证：").grid(row=position, column=0, sticky="e")
-            choice = ttk.Combobox(box, textvariable=method, values=("email", "mobileNO"), state="readonly", width=14)
-            choice.grid(row=position, column=1, sticky="w")
-            if field == "bound_mobile":
-                choice.configure(state="disabled")
-            position += 1
-            entry("old_code", "原绑定验证码")
-            entry("new_code", "新手机/邮箱验证码")
-            ttk.Label(box, text="email=邮箱，mobileNO=手机。先获取原验证码、验证身份，再获取新验证码并保存。\n短信需在官网完成人机验证；浏览器可能需重新登录，验证码是否适用于本会话由后台裁定。", foreground="#536477", wraplength=560).grid(row=position, column=0, columnspan=3, sticky="w", pady=5)
-            position += 1
-        elif field == "contact_address":
+        if field == "contact_address":
             entry("province", "省份（不含省字）")
             entry("city", "城市（直辖市填区）")
             entry("latitude", "纬度")
@@ -265,13 +422,13 @@ class BackendPanelMixin(CashierPermissionsMixin):
                 self._profile_windows.remove(window)
             window.destroy()
 
-        def submit(action: Callable[[ProfileWriter], dict | str], saved: bool) -> None:
+        def submit(action: Callable[[ProfileWriter], dict | str], saved: bool) -> bool:
             if self._profile_token is not None or self._busy or self._refresh_token is not None or self._trial_token is not None:
                 status.set("请等待当前保存或刷新完成")
-                return
+                return False
             if not self._logged_in or self._account_key() != account:
                 status.set("账号已切换，请关闭后重试")
-                return
+                return False
             token = object()
             self._profile_token = token
             self._busy = True
@@ -303,45 +460,15 @@ class BackendPanelMixin(CashierPermissionsMixin):
                     for button in buttons:
                         button.configure(state="normal")
             self.app.async_runner.submit(lambda: action(ProfileWriter(client)), lambda result: done(result), lambda exc: done(exc, True))
+            return True
 
         def save() -> None:
             values = {key: var.get() for key, var in variables.items()}
             if messagebox.askyesno("确认保存", f"将修改当前账号的{title}，是否提交后台？", parent=window):
                 value = values.pop("value")
-                verification_method = method.get()
-                submit(lambda writer: writer.save(field, value, method=verification_method, **values), True)
+                submit(lambda writer: writer.save(field, value, **values), True)
 
-        def code(old: bool) -> None:
-            target = method.get() if old else ("mobileNO" if field == "bound_mobile" else "email")
-            key = (account, target, old)
-            if time.monotonic() < self._profile_code_times.get(key, 0):
-                status.set("请等待120秒后再发送验证码")
-                return
-            if target == "mobileNO":
-                status.set("请在官网账号管理页完成人机验证并获取短信验证码，然后填回本窗口")
-                return
-            # Reserve before submission; retries after timeout cannot accidentally send repeated codes.
-            self._profile_code_times[key] = time.monotonic() + 120
-            value = variables["value"].get()
-            submit(lambda writer: writer.send_code(target, value, old=old), False)
-
-        def authorize() -> None:
-            verification_method = method.get()
-            password = variables["password"].get()
-            old_code = variables["old_code"].get()
-            submit(lambda writer: writer.authorize(verification_method, password, old_code), False)
-
-        def official() -> None:
-            import webbrowser
-            webbrowser.open(self.app.get_client().INFO_URL)
-
-        if field in {"bound_mobile", "bound_email"}:
-            for label, callback in (("获取原验证码", lambda: code(True)), ("验证身份", authorize),
-                                    ("获取新验证码", lambda: code(False)), ("官网验证", official)):
-                button = ttk.Button(actions, text=label, command=callback)
-                button.pack(side="left", padx=4)
-                buttons.append(button)
-        button = ttk.Button(actions, text="保存到后台", command=save)
+        button = ttk.Button(actions, text="保存到后台", style="Primary.TButton", command=save)
         button.pack(side="left", padx=4)
         buttons.append(button)
         ttk.Button(actions, text="关闭", command=close).pack(side="left", padx=4)

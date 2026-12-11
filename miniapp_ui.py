@@ -16,24 +16,27 @@ class MiniAppPanelMixin:
         self._miniapp_token: object | None = None
         self._miniapp_busy = False
         self._miniapp_windows: list[tk.Toplevel] = []
-        self.miniapp_panel = panel = ttk.Frame(self.catalog_pane, padding=8)
+        self.miniapp_panel = panel = ttk.Frame(self.catalog_pane, padding=6)
         self.catalog_pane.add(panel, text="小程序装修")
         panel.columnconfigure(0, weight=1)
-        panel.rowconfigure(2, weight=1)
-        panel.rowconfigure(4, weight=2)
+        panel.rowconfigure(2, weight=1, minsize=100, uniform="miniapp_tables")
+        panel.rowconfigure(4, weight=1, minsize=100, uniform="miniapp_tables")
         toolbar = ttk.Frame(panel)
-        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 5))
-        self.miniapp_fetch_btn = ttk.Button(toolbar, text="获取小程序配置", command=self._on_fetch_miniapp)
-        self.miniapp_fetch_btn.pack(side="left")
+        toolbar.grid(row=0, column=0, sticky="ew", pady=(0, 2))
+        toolbar.columnconfigure(1, weight=1)
+        self.miniapp_fetch_btn = ttk.Button(toolbar, text="获取小程序配置", style="Primary.TButton", command=self._on_fetch_miniapp)
+        self.miniapp_fetch_btn.grid(row=0, column=0, sticky="w")
         self.miniapp_status_var = tk.StringVar(master=self, value="请先登录")
-        ttk.Label(toolbar, textvariable=self.miniapp_status_var).pack(side="left", padx=10)
+        status_label = ttk.Label(toolbar, textvariable=self.miniapp_status_var)
+        status_label.grid(row=0, column=1, sticky="ew", padx=(10, 0))
+        status_label.bind("<Configure>", lambda e: status_label.configure(wraplength=max(100, e.width)))
         self.miniapp_origin_var = tk.StringVar(master=self, value="装修地址：登录后动态读取")
         address = ttk.Label(panel, textvariable=self.miniapp_origin_var)
-        address.grid(row=1, column=0, sticky="ew", pady=(0, 6))
+        address.grid(row=1, column=0, sticky="ew", pady=(0, 4))
         address.bind("<Configure>", lambda e: address.configure(wraplength=max(220, e.width)))
 
-        payments = ttk.LabelFrame(panel, text="支付配置（右键查看参数，密钥默认隐藏）", padding=5)
-        payments.grid(row=2, column=0, sticky="nsew", pady=(0, 8))
+        payments = ttk.LabelFrame(panel, text="支付配置（右键查看参数，密钥默认隐藏）", padding=4)
+        payments.grid(row=2, column=0, sticky="nsew", pady=(0, 3))
         self.miniapp_pay_tree = self._miniapp_table(payments, (
             ("config_id", "配置ID", 100), ("app_id", "小程序ID(AppID)", 260),
             ("app_type", "AppType", 90), ("secret", "密钥(AppSecret)", 180)), height=3)
@@ -41,9 +44,9 @@ class MiniAppPanelMixin:
         self.miniapp_pay_menu.add_command(label="查看支付参数", command=self._show_miniapp_payment)
         self.miniapp_pay_tree.bind("<Button-3>", self._miniapp_payment_menu)
         self.miniapp_pay_tree.bind("<Double-1>", lambda e: self._miniapp_open_row(e, self._show_miniapp_payment))
-        ttk.Label(panel, text="仅查询；不会保存支付参数、同步配置、提交审核或发布版本。", foreground="#666666").grid(
-            row=3, column=0, sticky="w", pady=(0, 6))
-        releases = ttk.LabelFrame(panel, text="发布配置（右键查看明细和接口识别结果）", padding=5)
+        ttk.Label(toolbar, text="仅查询，不保存或发布", foreground="#666666").grid(
+            row=0, column=2, sticky="e", padx=(8, 0))
+        releases = ttk.LabelFrame(panel, text="发布配置（右键查看明细和接口识别结果）", padding=4)
         releases.grid(row=4, column=0, sticky="nsew")
         self.miniapp_release_tree = self._miniapp_table(releases, (
             ("operations", "操作", 180), ("status", "状态", 140), ("submit_version", "提审版本", 120),
