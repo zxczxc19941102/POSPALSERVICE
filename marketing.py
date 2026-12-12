@@ -7,6 +7,13 @@ from typing import Any
 from urllib.parse import urlsplit
 
 from mobile_verification import checked_origin
+from management import ControlValues
+
+
+class MarketingControls(ControlValues):
+    """Exact non-secret marketing metadata, not all hidden controls on a page."""
+    ALLOWED = ControlValues.ALLOWED | {"userList", "hd_codeNumLimit", "hd_couponNumLimit", "hd_isExpireOnActivation",
+        "eshopUrlDomain", "hasProductSelectionRule", "showDiffStoreUseDiv"}
 
 
 PAGES: dict[str, tuple[str, str]] = {

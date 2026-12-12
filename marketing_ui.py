@@ -340,6 +340,19 @@ class MarketingPanelMixin:
                 return
         except (ValueError, IndexError):
             return
+        if kind == "pass" and action.control == "btnEditPassProduct":
+            self._open_native_pass_editor(state, action)
+            return
+        if action.control == "shareCouponQrCode" and kind in {"coupon", "gift"}:
+            self._precheck_marketing_activity(kind, state, action)
+            return
+        if ((kind in {"prepaid", "shopping", "privilege"} and action.control == "btnEditRule")
+                or (kind == "coupon" and action.control in {"btnEditPromotion", "btnProduceCode", "shareCouponQrCode"})
+                or (kind == "prepaid" and action.control == "btnCreateCard")
+                or (kind == "privilege" and action.control == "btnDeleteRule")
+                or (kind == "gift" and action.control in {"btnEdit", "produceGiftPackageCode", "shareCouponQrCode"})):
+            self._open_native_marketing(kind, state, action)
+            return
         account, client = self._account_key(), self.app.get_client()
         root = self.winfo_toplevel()
         browser = MobileVerification(self._profile_browser_bounds(root, 980, 720), root.winfo_id())
@@ -388,6 +401,116 @@ class MarketingPanelMixin:
 
         self.app.async_runner.submit_progress(work, done, failed, progress)
 
+    def _open_native_pass_editor(self, state: dict, action: MarketingAction) -> None:
+        """Open immediately; read/save callbacks remain account/token scoped."""
+        from pass_editor_ui import PassEditorWindow
+        account = self._account_key()
+        client = self.app.get_client()
+        token = object()
+        self._marketing_tokens["pass"] = token
+        widgets = self._marketing_widgets["pass"]
+        widgets["button"].configure(state="disabled")
+
+        def valid() -> bool:
+            return (self._marketing_tokens.get("pass") is token and self._logged_in
+                    and not self._global_stopped and self._account_key() == account)
+
+        def closed(saved: bool) -> None:
+            if not valid():
+                return
+            self._marketing_workers.pop("pass", None)
+            self._marketing_tokens.pop("pass", None)
+            widgets["button"].configure(state="normal")
+            self._marketing_status["pass"].set("次卡已保存，后台数据已核对" if saved else "次卡编辑已关闭")
+            if saved:
+                self._query_marketing("pass", 1, navigation=True)
+
+        try:
+            editor = PassEditorWindow(self, client, state["query"], action, valid, closed)
+            self._marketing_workers["pass"] = editor
+            self._marketing_status["pass"].set("正在读取次卡编辑资料…")
+            editor.load()
+        except Exception:
+            self._marketing_tokens.pop("pass", None)
+            worker = self._marketing_workers.pop("pass", None)
+            if worker:
+                worker.cancel()
+            widgets["button"].configure(state="normal")
+            self._marketing_status["pass"].set("次卡编辑窗口未能打开，请重新查询后重试")
+
+    def _precheck_marketing_activity(self, kind: str, state: dict, action: MarketingAction) -> None:
+        """Validate without a child window; open only a verified public activity URL."""
+        from marketing_native import NativeError, NativeMarketingService
+        from tkinter import messagebox
+        import webbrowser
+        client, account = self.app.get_client(), self._account_key()
+        result, token = state['result'], object()
+        service = NativeMarketingService(client, kind, state['query'], action, result.page, result.page_size)
+        self._marketing_workers[kind] = service
+        self._marketing_tokens[kind] = token
+        self._marketing_widgets[kind]['button'].configure(state='disabled')
+        self._marketing_status[kind].set('正在判断后台服务是否开启')
+        def valid() -> bool:
+            return (self._marketing_tokens.get(kind) is token and self._logged_in
+                    and not self._global_stopped and self._account_key() == account)
+        def finish(text: str) -> None:
+            self._marketing_workers.pop(kind, None)
+            self._marketing_tokens.pop(kind, None)
+            self._marketing_widgets[kind]['button'].configure(state='normal')
+            self._marketing_status[kind].set(text)
+        def failed(exc: Exception) -> None:
+            if not valid():
+                return
+            text = str(exc) if isinstance(exc, NativeError) else '活动链接校验失败，请稍后重试'
+            finish(text)
+            messagebox.showerror('服务器返回', text, parent=self.winfo_toplevel())
+        def checked(activity: dict) -> None:
+            if not valid():
+                return
+            self._marketing_status[kind].set('后台服务已开启，正在打开活动页面…')
+            # Browser dispatch is potentially blocking shell/registry IO, never Tk work.
+            # Tests mock this dispatch: background probes never open a real browser.
+            def open_page() -> bool:
+                service.check()
+                return webbrowser.open(activity['url'], new=2)
+            def opened(ok: bool) -> None:
+                if valid():
+                    finish('已打开活动页面' if ok else '系统浏览器未能打开活动页面')
+            self.app.async_runner.submit(open_page, opened, failed)
+        self.app.async_runner.submit(service.activity, checked, failed)
+
+    def _open_native_marketing(self, kind: str, state: dict, action: MarketingAction) -> None:
+        from marketing_native_ui import NativeMarketingWindow
+        client, account = self.app.get_client(), self._account_key()
+        token = object()
+        self._marketing_tokens[kind] = token
+        widgets = self._marketing_widgets[kind]
+        widgets["button"].configure(state="disabled")
+        result = state["result"]
+        def valid() -> bool:
+            return (self._marketing_tokens.get(kind) is token and self._logged_in
+                    and not self._global_stopped and self._account_key() == account)
+        def closed(changed: bool) -> None:
+            if not valid():
+                return
+            self._marketing_workers.pop(kind, None)
+            self._marketing_tokens.pop(kind, None)
+            widgets["button"].configure(state="normal")
+            if changed:
+                self._query_marketing(kind, result.page, navigation=True)
+        try:
+            editor = NativeMarketingWindow(self, client, kind, state["query"],
+                action, result.page, result.page_size, valid, closed)
+            self._marketing_workers[kind] = editor
+            editor.load()
+        except Exception:
+            self._marketing_tokens.pop(kind, None)
+            worker = self._marketing_workers.pop(kind, None)
+            if worker:
+                worker.cancel()
+            widgets["button"].configure(state="normal")
+            self._marketing_status[kind].set("\u539f\u751f\u64cd\u4f5c\u7a97\u53e3\u672a\u80fd\u6253\u5f00\uff0c\u8bf7\u91cd\u65b0\u67e5\u8be2\u540e\u91cd\u8bd5")
+
     def _turn_marketing(self, delta: int) -> None:
         result = self._marketing_states["coupon"].get("result")
         if result and 1 <= result.page + delta <= max(1, math.ceil(result.total / result.page_size)):
@@ -400,6 +523,7 @@ class MarketingPanelMixin:
 
     def _stop_marketing_pages(self) -> None:
         """Invalidate queued callbacks immediately, without waiting for network I/O."""
+        self._marketing_tokens.clear()
         for worker in tuple(getattr(self, "_marketing_workers", {}).values()):
             worker.cancel()
         self._marketing_workers.clear()

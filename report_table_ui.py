@@ -26,6 +26,10 @@ class ReportTable(tk.Canvas):
         self._scale = scale
         self._font = tkfont.nametofont("TkDefaultFont", root=self).copy()
         self._font.configure(size=-round(12 * scale))
+        # A conservative upper bound avoids a Tcl font roundtrip per numeric
+        # cell. Long/multiline/non-numeric values still use exact wrapping.
+        self._numeric_chars = frozenset('0123456789-/:. ')
+        self._numeric_width = max(self._font.measure(c) for c in self._numeric_chars) + 1
         self._head_font = self._font.copy()
         self._head_font.configure(weight="bold")
         self._line = self._font.metrics("linespace") + round(3 * scale)
@@ -184,6 +188,8 @@ class ReportTable(tk.Canvas):
         return max(round(36 * self._scale), max(heights, default=0))
 
     def _wrap(self, value: str, width: int) -> tuple[str, ...]:
+        if set(value) <= self._numeric_chars and len(value) * self._numeric_width <= width:
+            return (value,)
         cache = getattr(self, "_wrap_cache", None)
         if cache is None:
             self._wrap_cache: dict[tuple[str, int], tuple[str, ...]] = {}

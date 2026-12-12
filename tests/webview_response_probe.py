@@ -12,7 +12,9 @@ from typing import Any
 
 def main() -> int:
     """Check native event-loop and editable input while assets are still loading."""
-    from run_tests_silent import _api, DESKTOP_ACCESS
+    from run_tests_silent import _api, DESKTOP_ACCESS, suppress_native_error_dialogs, require_noninteractive_webview_station
+    suppress_native_error_dialogs()
+    require_noninteractive_webview_station()
     name = os.environ.get('POSPAL_TEST_DESKTOP', '')
     if not name.startswith('PospalTests_'):
         raise RuntimeError('An isolated test desktop is required')

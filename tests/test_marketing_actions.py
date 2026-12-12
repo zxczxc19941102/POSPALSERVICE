@@ -108,35 +108,38 @@ class MarketingActionUI(unittest.TestCase):
     drain = query_tests.MarketingNativeTests.drain
     complete_pending = query_tests.MarketingNativeTests.complete_pending
 
-    def load(self) -> MarketingAction:
-        self.client = client_for({'successed': True, 'view': table('shopping', 'btnEditRule')})
+    def load(self, kind='shopping', control='btnEditRule') -> MarketingAction:
+        extra = 'data-rule-id="100" data-rule-user-id="123"' if control == 'btnEditPassProductCombo' else ''
+        self.client = client_for({'successed': True, 'view': table(kind, control, extra=extra)})
         self.client.UA = 'synthetic-agent'
         self.app.get_client = lambda: self.client
-        self.frame._query_marketing('shopping')
+        self.frame._query_marketing(kind)
         self.complete_pending()
-        return self.frame._marketing_states['shopping']['result'].rows[0].actions[0]
+        return self.frame._marketing_states[kind]['result'].rows[0].actions[0]
 
+    # Gift editing is now native; keep fallback WebView contracts covered with
+    # the existing combo-pass route, and test gift natively in test_marketing_revision.
     def test_open_close_refresh_only_same_module_and_keep_original_query(self) -> None:
-        action = self.load()
+        action = self.load('pass', 'btnEditPassProductCombo')
         browser = Mock()
         with patch('marketing_ui.MobileVerification', return_value=browser), patch('marketing_ui.session_cookies', return_value=[]):
-            self.frame._marketing_action('shopping', '0', action)
-            self.frame._marketing_action('shopping', '0', action)
+            self.frame._marketing_action('pass', '0', action)
+            self.frame._marketing_action('pass', '0', action)
             self.assertEqual(len(self.pending), 1)
             self.complete_pending()
             self.assertEqual(len(self.pending), 1)  # scoped readback queued after close
             context = browser.run.call_args.args[0]
-            self.assertEqual(context['path'], PAGES['shopping'][1])
+            self.assertEqual(context['path'], PAGES['pass'][1])
             self.assertEqual(context['origin'], self.client.account_origin)
-            self.assertIn('shopping', self.frame._marketing_tokens)
-            self.assertNotIn('gift', self.frame._marketing_tokens)
+            self.assertIn('pass', self.frame._marketing_tokens)
+            self.assertNotIn('shopping', self.frame._marketing_tokens)
             self.complete_pending()
         self.assertFalse(self.frame._marketing_workers)
 
     def test_stop_and_account_change_discard_late_editor_completion(self) -> None:
-        action = self.load()
+        action = self.load('pass', 'btnEditPassProductCombo')
         with patch('marketing_ui.MobileVerification') as cls:
-            self.frame._marketing_action('shopping', '0', action)
+            self.frame._marketing_action('pass', '0', action)
             work, good, bad, notify = self.pending.pop()
             self.frame._stop_marketing_pages()
             cls.return_value.cancel.assert_called_once()
@@ -144,17 +147,17 @@ class MarketingActionUI(unittest.TestCase):
             bad(RuntimeError('late'))
             notify('late')
             self.assertFalse(self.pending)
-            self.assertEqual(self.frame._marketing_status['shopping'].get(), '后台操作已停止')
+            self.assertEqual(self.frame._marketing_status['pass'].get(), '后台操作已停止')
 
     def test_slow_preflight_and_child_wait_keep_tk_responsive(self) -> None:
-        action = self.load()
+        action = self.load('pass', 'btnEditPassProductCombo')
         self.app.async_runner.submit_progress = self.real_submit
         entered, release, finished = threading.Event(), threading.Event(), threading.Event()
         thread_ids = []
         def slow(*args):
             thread_ids.append(threading.get_ident()); entered.set()
             release.wait(2)
-            return {'kind': 'shopping'}
+            return {'kind': 'pass'}
         browser = Mock()
         browser.run.side_effect = lambda _c: finished.set()
         beat = threading.Event()
@@ -162,7 +165,7 @@ class MarketingActionUI(unittest.TestCase):
         with patch('marketing_ui.prepare_action', side_effect=slow), patch('marketing_ui.MobileVerification', return_value=browser), patch('marketing_ui.session_cookies', return_value=[]):
             try:
                 start = time.perf_counter()
-                self.frame._marketing_action('shopping', '0', action)
+                self.frame._marketing_action('pass', '0', action)
                 self.assertLess(time.perf_counter() - start, .12)
                 self.assertTrue(entered.wait(1))
                 self.drain(beat.is_set, timeout=.15)

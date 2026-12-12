@@ -14,6 +14,7 @@ class MarketingTable(ReportTable):
     def __init__(self, master: tk.Misc, command: Callable, **kwargs: Any) -> None:
         self._actions: dict[str, tuple[MarketingAction, ...]] = {}
         self._hits: list[tuple[float, float, float, float, str, MarketingAction]] = []
+        self._context_menu: tk.Menu | None = None
         self._command = command
         super().__init__(master, **kwargs)
         self.bind('<Button-3>', self._menu)
@@ -24,6 +25,9 @@ class MarketingTable(ReportTable):
         self._schedule()
 
     def delete(self, *items: str) -> None:
+        if self._context_menu is not None:
+            self._context_menu.destroy()
+            self._context_menu = None
         for iid in items:
             self._actions.pop(iid, None)
         self._hits.clear()
@@ -83,14 +87,22 @@ class MarketingTable(ReportTable):
         actions = self._actions.get(iid, ())
         if not actions:
             return
-        menu = tk.Menu(self, tearoff=False)
+        if self._context_menu is not None:
+            self._context_menu.destroy()
+        menu = self._context_menu = tk.Menu(self, tearoff=False)
         for action in actions:
-            menu.add_command(label=action.label, command=lambda a=action: self._command(iid, a))
+            menu.add_command(label=action.label, command=lambda a=action: self._invoke_menu(iid, a))
         try:
             menu.tk_popup(event.x_root, event.y_root)
         finally:
             menu.grab_release()
-            menu.destroy()
+            # tk_popup returns before selection. Keep Tcl callbacks alive until
+            # the next popup or owner destruction, otherwise Edit never fires.
+
+    def _invoke_menu(self, iid: str, action: MarketingAction) -> None:
+        """Discard stale popup selections after query/account changes."""
+        if iid in self._rows and action in self._actions.get(iid, ()):
+            self._command(iid, action)
 
     def _keyboard(self, _event: tk.Event) -> str:
         selected = self.selection()

@@ -28,3 +28,6 @@ _tmp_*/
 
 # Executables stay local; distribute via GitHub Releases.
 *.exe
+
+# Authenticated inspection snapshots must remain private.
+/promotion_detail_live.json

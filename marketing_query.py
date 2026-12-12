@@ -158,10 +158,12 @@ class MarketingReader:
         self.client = client
         self.contexts: dict[str, MarketingContext] = {}
         self.snapshots: dict[str, dict] = {}
+        self.context_html: dict[str, str] = {}
 
     def context(self, kind: str) -> MarketingContext:
         if kind not in self.contexts:
             html = load_marketing_html(self.client, kind)
+            self.context_html[kind] = html
             root = Fragment(html).root
             current = next((node.attrs.get("value", "") for node in root.walk("input")
                             if node.attrs.get("id") == "hf_storeId"), "")

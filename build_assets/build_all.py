@@ -265,7 +265,8 @@ def main() -> int:
     start = time.monotonic()
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     os.environ.setdefault("OMP_NUM_THREADS", "2")
-    result = run([sys.executable, "-B", "-m", "unittest", "discover", "-s", "tests", "-v"], cwd=PROJECT)
+    result = run([sys.executable, "-B", os.path.join(PROJECT, "tests", "run_tests_silent.py"),
+                  "--timeout", "900"], cwd=PROJECT, timeout=930)
     if result.returncode != 0:
         raise RuntimeError("回归测试未通过：\n" + (result.stderr or "")[-6000:])
     print("[tests] " + "\n".join((result.stderr or "").splitlines()[-4:]))

@@ -83,7 +83,7 @@ class PublicationGateTests(unittest.TestCase):
     def execute(self, failure: str | None = None) -> None:
         """用隔离临时项目验证发布状态机，不触碰真实产物和证书。"""
         result = subprocess.CompletedProcess([], 1 if failure == "tests" else 0, "", "test result")
-        with patch.object(release, "run", return_value=result), \
+        with patch.object(release, "run", return_value=result) as runner, \
                 patch.object(release, "ensure_icon"), \
                 patch.object(release, "build", return_value=str(self.candidate),
                              side_effect=RuntimeError("build failed") if failure == "build" else None), \
@@ -93,6 +93,10 @@ class PublicationGateTests(unittest.TestCase):
                 patch.object(release, "verify_artifact"), \
                 patch.object(release, "smoke", return_value=failure != "smoke"):
             release.main()
+            command = runner.call_args_list[0].args[0]
+            self.assertEqual(Path(command[2]).name, "run_tests_silent.py")
+            self.assertIn("--timeout", command)
+            self.assertEqual(runner.call_args_list[0].kwargs["timeout"], 930)
 
     def test_all_failure_gates_preserve_old_release(self) -> None:
         """测试/构建/签名/验证/冒烟任一失败均不消耗版本。"""

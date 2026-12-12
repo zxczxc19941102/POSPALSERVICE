@@ -14,7 +14,9 @@ from urllib.parse import urlsplit
 
 def main() -> int:
     """Open one existing editor with all write requests blocked at WebView2."""
-    from run_tests_silent import _api, DESKTOP_ACCESS
+    from run_tests_silent import _api, DESKTOP_ACCESS, suppress_native_error_dialogs, require_noninteractive_webview_station
+    suppress_native_error_dialogs()
+    require_noninteractive_webview_station()
     name=os.environ.get('POSPAL_TEST_DESKTOP','')
     if not name.startswith('PospalTests_'):
         raise RuntimeError('Isolated desktop required')
