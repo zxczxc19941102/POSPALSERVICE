@@ -95,13 +95,72 @@ class _ProcessJob:
             self.handle = None
 
 
+_test_desktop_handles: list[int] = []
+
+
+def connect_test_desktop(*, allow_interactive_station: bool = False) -> None:
+    """Attach test children before CLR starts; Popen does not marshal lpDesktop.
+
+    No effect in normal application runs. The station's actual visibility is
+    checked independently of environment names, and failure never falls back.
+    Keep handles until process exit so later CLR threads stay on that station.
+    """
+    desktop = os.environ.get('POSPAL_TEST_DESKTOP', '')
+    if not desktop:
+        return
+    station = os.environ.get('POSPAL_TEST_STATION', '')
+    failure = 'Unsafe isolated test window station. No WebView was started.'
+    if not desktop.startswith('PospalTests_') or not station or any(c in station+desktop for c in '\\/:\x00'):
+        raise RuntimeError(failure)
+    from ctypes import wintypes as w
+    api = ctypes.WinDLL('user32', use_last_error=True)
+    api.OpenWindowStationW.argtypes = [w.LPCWSTR, w.BOOL, w.DWORD]
+    api.OpenWindowStationW.restype = w.HANDLE
+    api.SetProcessWindowStation.argtypes = [w.HANDLE]
+    api.SetProcessWindowStation.restype = w.BOOL
+    api.OpenDesktopW.argtypes = [w.LPCWSTR, w.DWORD, w.BOOL, w.DWORD]
+    api.OpenDesktopW.restype = w.HANDLE
+    api.SetThreadDesktop.argtypes = [w.HANDLE]
+    api.SetThreadDesktop.restype = w.BOOL
+    api.GetUserObjectInformationW.argtypes = [w.HANDLE, ctypes.c_int, ctypes.c_void_p,
+                                             w.DWORD, ctypes.POINTER(w.DWORD)]
+    api.CloseWindowStation.argtypes = [w.HANDLE]
+    api.CloseDesktop.argtypes = [w.HANDLE]
+    station_handle = api.OpenWindowStationW(station, False, 0x000F037F)
+    desktop_handle = None
+    try:
+        if not station_handle:
+            raise ctypes.WinError(ctypes.get_last_error())
+        flags = (w.DWORD * 3)()
+        needed = w.DWORD()
+        if not api.GetUserObjectInformationW(station_handle, 1, flags, ctypes.sizeof(flags), ctypes.byref(needed)):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if (station.lower() == 'winsta0' or flags[2] & 1) and not allow_interactive_station:
+            raise RuntimeError(failure)
+        if not api.SetProcessWindowStation(station_handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        desktop_handle = api.OpenDesktopW(desktop, 0, False, 0x000F01FF)
+        if not desktop_handle or not api.SetThreadDesktop(desktop_handle):
+            raise ctypes.WinError(ctypes.get_last_error())
+        _test_desktop_handles.extend([station_handle, desktop_handle])
+    except BaseException:
+        if desktop_handle:
+            api.CloseDesktop(desktop_handle)
+        if station_handle:
+            api.CloseWindowStation(station_handle)
+        raise
+
+
 def worker_startupinfo() -> Any:
-    """Keep child WebViews on the explicit isolated desktop used by silent tests."""
+    """Describe the test desktop; connect_test_desktop performs the real attach."""
     desktop = os.environ.get('POSPAL_TEST_DESKTOP', '')
     if sys.platform != 'win32' or not desktop.startswith('PospalTests_'):
         return None
     info = subprocess.STARTUPINFO()
-    info.lpDesktop = 'winsta0\\' + desktop
+    station = os.environ.get('POSPAL_TEST_STATION', 'winsta0')
+    if not station or any(char in station for char in '\\/:\x00'):
+        raise ValueError('Invalid isolated test window station')
+    info.lpDesktop = station + '\\' + desktop
     return info
 
 
@@ -317,6 +376,7 @@ def native_binding_script(edit_type: str) -> str:
 def run_worker(context: dict, *, inspect_only: bool = False, activation: queue.Queue | None = None,
                on_preloaded: Any = None, on_closed: Any = None) -> dict:
     """Child-process entry; WebView2 runs on its own main thread, not Tk's."""
+    connect_test_desktop()
     import time
     import webview
     import clr  # Load pythonnet before importing its managed System namespace.

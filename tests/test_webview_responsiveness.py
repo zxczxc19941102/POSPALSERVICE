@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from mobile_verification import _ProcessJob
+from mobile_verification import _ProcessJob, worker_startupinfo
 
 
 @unittest.skipUnless(sys.platform == 'win32' and os.environ.get('POSPAL_TEST_DESKTOP'),
@@ -15,8 +15,7 @@ class RealWebViewResponsivenessTests(unittest.TestCase):
     def test_warm_and_loading_pages_accept_input_without_blocking_native_ui(self) -> None:
         for scenario in ('warm', 'early'):
             with self.subTest(scenario=scenario):
-                startup = subprocess.STARTUPINFO()
-                startup.lpDesktop = 'winsta0\\' + os.environ['POSPAL_TEST_DESKTOP']
+                startup = worker_startupinfo()
                 process = subprocess.Popen(
                     [sys.executable, str(Path(__file__).with_name('webview_response_probe.py')), scenario],
                     stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding='utf-8',

@@ -8,7 +8,7 @@ import subprocess
 import sys
 import unittest
 
-from mobile_verification import _ProcessJob
+from mobile_verification import _ProcessJob, worker_startupinfo
 
 
 @unittest.skipUnless(sys.platform=='win32' and os.environ.get('POSPAL_TEST_DESKTOP'),
@@ -17,8 +17,7 @@ class MarketingWebViewTests(unittest.TestCase):
     def test_all_seven_open_only_selected_record_and_do_not_submit_writes(self) -> None:
         for kind in ('pass','coupon','prepaid','shopping','privilege','gift','custom_code'):
             with self.subTest(kind=kind):
-                startup = subprocess.STARTUPINFO()
-                startup.lpDesktop='winsta0\\'+os.environ['POSPAL_TEST_DESKTOP']
+                startup = worker_startupinfo()
                 process=subprocess.Popen([sys.executable,str(Path(__file__).with_name('marketing_webview_probe.py')),kind],
                     stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf8',startupinfo=startup,
                     creationflags=subprocess.CREATE_NO_WINDOW|subprocess.NORMAL_PRIORITY_CLASS)

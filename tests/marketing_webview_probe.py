@@ -14,6 +14,9 @@ def main() -> int:
     """Exercise production snapshot routing and operation script without a server."""
     from run_tests_silent import _api, DESKTOP_ACCESS, suppress_native_error_dialogs, require_noninteractive_webview_station
     suppress_native_error_dialogs()
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+    from mobile_verification import connect_test_desktop
+    connect_test_desktop()
     require_noninteractive_webview_station()
     name = os.environ.get('POSPAL_TEST_DESKTOP', '')
     if not name.startswith('PospalTests_'):

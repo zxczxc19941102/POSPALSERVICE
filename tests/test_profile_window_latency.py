@@ -74,8 +74,8 @@ class WindowLatencyTests(unittest.TestCase):
         self.assertEqual(process.stdout.readline.call_count, 3)
 
     def test_silent_test_children_have_an_explicit_private_desktop(self) -> None:
-        with patch.dict(os.environ, {'POSPAL_TEST_DESKTOP': 'PospalTests_fixture'}):
-            self.assertEqual(worker_startupinfo().lpDesktop, 'winsta0\\PospalTests_fixture')
+        with patch.dict(os.environ, {'POSPAL_TEST_DESKTOP': 'PospalTests_fixture', 'POSPAL_TEST_STATION': 'Service_fixture'}):
+            self.assertEqual(worker_startupinfo().lpDesktop, 'Service_fixture\\PospalTests_fixture')
         with patch.dict(os.environ, {'POSPAL_TEST_DESKTOP': ''}):
             self.assertIsNone(worker_startupinfo())
 

@@ -201,6 +201,10 @@ class MarketingActionUI(unittest.TestCase):
         self.assertEqual(hits[-1], (iid, expected))
         tree.yview_moveto(.7); self.app.update()
         self.assertLess(tree._rendered_rows, 50)
+        self.assertTrue(tree._hits, {'height': tree.winfo_height(), 'view': tree.yview(),
+                                   'offsets': (tree._offsets[0], tree._offsets[-1]),
+                                   'rendered': tree._rendered_rows, 'paint_job': tree._paint_job,
+                                   'top': tree.canvasy(0), 'header': tree._header_height})
         left, top, right, bottom, iid, expected = tree._hits[-1]
         event = SimpleNamespace(x=(left+right)/2-tree.canvasx(0), y=(top+bottom)/2-tree.canvasy(0))
         tree._click(event)

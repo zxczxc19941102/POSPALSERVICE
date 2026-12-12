@@ -6,7 +6,7 @@ from pathlib import Path
 import subprocess
 import sys
 import unittest
-from mobile_verification import _ProcessJob
+from mobile_verification import _ProcessJob, worker_startupinfo
 
 
 @unittest.skipUnless(os.environ.get('POSPAL_LIVE_USER') and os.environ.get('POSPAL_LIVE_PASSWORD')
@@ -15,7 +15,7 @@ class MarketingLiveReadOnlyTests(unittest.TestCase):
     def test_existing_editors_load_real_fields_without_any_write_attempt(self)->None:
         for kind in os.environ.get('POSPAL_LIVE_KINDS','pass,prepaid,shopping,privilege,gift').split(','):
             with self.subTest(kind=kind):
-                startup=subprocess.STARTUPINFO();startup.lpDesktop='winsta0\\'+os.environ['POSPAL_TEST_DESKTOP']
+                startup=worker_startupinfo()
                 process=subprocess.Popen([sys.executable,str(Path(__file__).with_name('marketing_live_read_probe.py')),kind],
                     stdout=subprocess.PIPE,stderr=subprocess.PIPE,text=True,encoding='utf8',startupinfo=startup,
                     creationflags=subprocess.CREATE_NO_WINDOW|subprocess.NORMAL_PRIORITY_CLASS)
