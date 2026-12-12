@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 VSVersionInfo(
   ffi=FixedFileInfo(
-    filevers=(2, 8, 0, 0),
-    prodvers=(2, 8, 0, 0),
+    filevers=(2, 9, 0, 0),
+    prodvers=(2, 9, 0, 0),
     mask=0x3f,
     flags=0x0,
     OS=0x40004,
@@ -16,12 +16,12 @@ VSVersionInfo(
         '080404b0',
         [StringStruct('CompanyName', 'Codebuddysoft'),
          StringStruct('FileDescription', '银豹后台软件版'),
-         StringStruct('FileVersion', '2.8.0.0'),
+         StringStruct('FileVersion', '2.9.0.0'),
          StringStruct('InternalName', 'PospalIndustrySwitcher'),
          StringStruct('LegalCopyright', 'Copyright (C) 2026 Codebuddysoft'),
-         StringStruct('OriginalFilename', '银豹后台软件版V2.8.exe'),
+         StringStruct('OriginalFilename', '银豹后台软件版V2.9.exe'),
          StringStruct('ProductName', '银豹后台软件版'),
-         StringStruct('ProductVersion', '2.8.0.0')])
+         StringStruct('ProductVersion', '2.9.0.0')])
     ]),
     VarFileInfo([VarStruct('Translation', [2052, 1200])])
   ]
