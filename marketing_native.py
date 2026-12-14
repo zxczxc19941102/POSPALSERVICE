@@ -76,6 +76,8 @@ class NativeDraft:
     html: str
     fields: list[EditField] = field(default_factory=list)
     write_block: str = ''
+    origin: str = ''
+    store: str = ''
 
 
 YES_NO = (('否', 0), ('是', 1))
@@ -203,6 +205,7 @@ class NativeMarketingService:
         self.uncertain = False
         self.committed = False
         self.issued = False
+        self.deleted = False
 
     def cancel(self) -> None:
         self.stopped.set()
@@ -220,6 +223,7 @@ class NativeMarketingService:
 
     def request(self, path: str, data: dict, *, write: bool = False, params: dict | None = None, files: dict | None = None) -> dict:
         reads = {
+            'custom_code': {'/Promotion/LoadCustomCodeCategoryList'},
             'prepaid': {'/PrepaidCard/FindRule', '/PrepaidCard/LoadRuleSummary',
                         '/Setting/LoadCustomPayMethodsDDLJson', '/Cashier/LoadCasheirDDLJson'},
             'shopping': {'/ShoppingCard/FindRule'},
@@ -230,11 +234,12 @@ class NativeMarketingService:
                      '/GiftPackage/LoadProduceLogCodes', '/Promotion/CheckHasWechatShopVip'},
         }
         writes = {
-            'prepaid': {'/PrepaidCard/SaveRule', '/PrepaidCard/CreateCardByRandom', '/PrepaidCard/CreateCardByImport'},
-            'shopping': {'/ShoppingCard/SaveRule'},
+            'custom_code': {'/Promotion/DeleteCustomCodeCategory', '/Promotion/SaveCustomCodeCategory'},
+            'prepaid': {'/PrepaidCard/SaveRule', '/PrepaidCard/Delete', '/PrepaidCard/CreateCardByRandom', '/PrepaidCard/CreateCardByImport'},
+            'shopping': {'/ShoppingCard/SaveRule', '/ShoppingCard/Delete'},
             'privilege': {'/CustomerPrivilegeCard/SaveRule', '/CustomerPrivilegeCard/DeleteRule'},
-            'coupon': {'/Promotion/ProduceCouponCodes'},
-            'gift': {'/GiftPackage/ProduceGiftPackageCodes', '/GiftPackage/SaveGiftPackage'},
+            'coupon': {'/Promotion/ProduceCouponCodes', '/Promotion/DeletePromotionRule'},
+            'gift': {'/GiftPackage/ProduceGiftPackageCodes', '/GiftPackage/SaveGiftPackage', '/GiftPackage/Delete'},
         }
         if path not in (writes if write else reads).get(self.kind, set()):
             raise NativeError('\u672a\u7ecf\u6838\u9a8c\u7684\u540e\u53f0\u64cd\u4f5c\u5df2\u963b\u6b62')
@@ -284,7 +289,18 @@ class NativeMarketingService:
     def load_edit(self) -> NativeDraft:
         html = self.permission()
         ids = dict(self.action.identity)
-        if self.kind in ('prepaid', 'shopping'):
+        if self.kind == 'custom_code':
+            if self.action.control not in {'updateGroup', 'deleteGroup'} or ids.get('data-groupuid') == '-1':
+                raise NativeError('后台未提供该分类编辑参数')
+            data = self.request('/Promotion/LoadCustomCodeCategoryList', {})
+            groups = data.get('categoryGroupList')
+            matches = [g for g in groups if isinstance(g, dict)
+                       and str(g.get('TxtUid', g.get('uid', ''))) == ids['data-groupuid']
+                       and str(g.get('userId', '')) == ids['data-groupuserid']] if isinstance(groups, list) else []
+            if len(matches) != 1:
+                raise NativeError('后台分类或所属门店已变化，请重新查询')
+            record = matches[0]
+        elif self.kind in ('prepaid', 'shopping'):
             data = self.request('/' + ('PrepaidCard' if self.kind == 'prepaid' else 'ShoppingCard') + '/FindRule', {'ruleId': ids['data']})
             record = data.get('rule')
             if not isinstance(record, dict) or str(record.get('id')) != ids['data']:
@@ -308,7 +324,7 @@ class NativeMarketingService:
         else:
             raise NativeError('后台未提供此原生编辑入口')
         record = deepcopy(record)
-        fields, blocked = editor_fields(self.kind, record, html)
+        fields, blocked = ([EditField('name', '项目名称')], '') if self.kind == 'custom_code' else editor_fields(self.kind, record, html)
         fields += self.item_fields(record)
         if self.kind == 'privilege':
             record['@usageMode'] = '1' if record.get('UsageLimitTypeForItem') else ('2' if record.get('UsageLimitTicketsNum') else '0')
@@ -316,7 +332,8 @@ class NativeMarketingService:
                   or self.kind in ('gift', 'privilege')]
         if self.kind == 'privilege' and self.action.control == 'btnDeleteRule':
             blocked = ''
-        return NativeDraft(self.kind, self.action, deepcopy(record), data, html, fields, blocked)
+        return NativeDraft(self.kind, self.action, deepcopy(record), data, html, fields, blocked,
+                           self.origin, str(self.query.store or self.reader.contexts[self.kind].current_store))
 
     def item_fields(self, record: dict) -> list[EditField]:
         """Expose known nested fields as named inputs, never raw JSON editors."""
@@ -496,6 +513,32 @@ class NativeMarketingService:
     def save_edit(self, draft: NativeDraft, changes: dict, progress=lambda _: None) -> bool:
         if self.uncertain:
             raise NativeUncertain('上次结果不确定，请重新读取后再保存')
+        if self.kind == 'custom_code':
+            self.check()
+            if draft.origin != self.origin or draft.action != self.action or self.action.control != 'updateGroup':
+                raise NativeError('分类编辑状态已失效，请重新查询')
+            if set(changes) - {'name'}:
+                raise NativeError('后台未提供该分类编辑参数')
+            name = str(changes.get('name', draft.record.get('name', ''))).strip()
+            if not name:
+                raise NativeError('请输入项目名称')
+            if name == draft.record.get('name'):
+                return False
+            current = self.load_edit()
+            if current.record != draft.record or current.store != draft.store:
+                raise NativeError('后台分类已变化，请重新读取')
+            progress('50% · 正在保存分类')
+            self.request('/Promotion/SaveCustomCodeCategory',
+                         {'uid': dict(self.action.identity)['data-groupuid'], 'name': name}, write=True)
+            self.uncertain = True
+            progress('80% · 正在读取后台核对')
+            saved = self.load_edit()
+            if saved.record.get('name') != name:
+                self.uncertain = True
+                raise NativeUncertain('后台已接收保存但读取结果不一致，请重新查询核对')
+            self.uncertain = False
+            progress('100% · 后台已确认保存')
+            return True
         wanted = self.payload(draft, changes)
         if wanted == self.payload(draft, {}):
             return False
@@ -533,21 +576,60 @@ class NativeMarketingService:
         progress('100% · 后台已保存并核对')
         return True
 
-    def delete_privilege(self, snapshot: NativeDraft, progress=lambda _: None) -> dict:
-        """Delete only the explicitly confirmed current rule; never replay uncertainty."""
-        if self.kind != 'privilege' or self.action.control != 'btnDeleteRule':
-            raise NativeError('当前记录不允许删除')
-        if self.uncertain or self.committed:
+    def delete_warning(self, snapshot: NativeDraft) -> str:
+        """Mirror the official single-record confirmation and its restrictions."""
+        controls = {'prepaid': {'btnEditRule'}, 'shopping': {'btnEditRule'},
+                    'privilege': {'btnEditRule', 'btnDeleteRule'}, 'coupon': {'btnEditPromotion'},
+                    'gift': {'btnEdit'}, 'custom_code': {'updateGroup', 'deleteGroup'}}
+        if (snapshot.kind != self.kind or snapshot.action != self.action
+                or snapshot.origin != self.origin or self.action.control not in controls.get(self.kind, set())):
+            raise NativeError('当前记录不允许删除，请重新查询')
+        if self.kind == 'shopping' and str(snapshot.record.get('allowSell')) != '0':
+            raise NativeError('只有禁售的购物卡规则才允许删除!')
+        if self.kind == 'coupon':
+            node = next((n for n in Fragment(snapshot.html).root.walk('input')
+                         if n.attrs.get('id') == 'hasEditPromotionAuth'), None)
+            if node is not None and node.attrs.get('value', '').casefold() == 'false':
+                raise NativeError('当前账号没有编辑及删除促销活动的权限')
+        return {'prepaid': '确认删除预付卡', 'shopping': '删除购物卡规则会导致已经持有该购物卡的会员不能使用，请谨慎确认操作！',
+                'privilege': '确认删除该权益卡？', 'coupon': '确认删除',
+                'gift': '确定要删除该礼品包吗？', 'custom_code': '确认删除该分类？'}.get(self.kind, '')
+
+    def delete_edit(self, snapshot: NativeDraft, progress=lambda _: None) -> dict:
+        """Revalidate the exact account, action, record and official delete condition."""
+        if self.uncertain or self.deleted:
             raise NativeUncertain('已提交或结果不确定，请先重新查询')
-        progress('20% · 正在核对删除权限与后台记录')
+        self.check()
+        self.delete_warning(snapshot)
+        progress('15% · 正在核对删除权限与后台记录')
         current = self.load_edit()
-        if current.record != snapshot.record:
-            raise NativeError('后台记录已变化，请重新读取后再删除')
-        progress('50% · 正在删除')
-        result = self.request('/CustomerPrivilegeCard/DeleteRule',
-            {'userId': current.record['UserId'], 'uid': current.record['RuleUid']}, write=True)
+        if (current.origin != snapshot.origin or current.store != snapshot.store
+                or current.record != snapshot.record or current.fields != snapshot.fields):
+            raise NativeError('后台记录或权限已变化，请重新读取后再删除')
+        self.delete_warning(current)
+        record = current.record
+        if self.kind == 'prepaid':
+            path, data = '/PrepaidCard/Delete', {'id': record['id']}
+        elif self.kind == 'shopping':
+            path, data = '/ShoppingCard/Delete', {'id': record['id']}
+        elif self.kind == 'privilege':
+            path, data = '/CustomerPrivilegeCard/DeleteRule', {'userId': record['UserId'], 'uid': record['RuleUid']}
+        elif self.kind == 'coupon':
+            path, data = '/Promotion/DeletePromotionRule', {'ruleId': record['id']}
+        elif self.kind == 'custom_code':
+            path, data = '/Promotion/DeleteCustomCodeCategory', {'uid': dict(self.action.identity)['data-groupuid']}
+        else:
+            path, data = '/GiftPackage/Delete', {'uid': record['uid'], 'userid': current.store}
+        progress('55% · 正在删除')
+        result = self.request(path, data, write=True)
+        self.deleted = True
         progress('100% · 后台已确认删除')
         return result
+
+    def delete_privilege(self, snapshot: NativeDraft, progress=lambda _: None) -> dict:
+        if self.kind != 'privilege' or self.action.control != 'btnDeleteRule':
+            raise NativeError('当前记录不允许删除')
+        return self.delete_edit(snapshot, progress)
 
     def code_context(self) -> dict:
         html = self.permission()

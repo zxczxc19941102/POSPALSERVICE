@@ -195,7 +195,7 @@ class PassEditorService:
 
     def _post(self, path: str, data: dict) -> dict:
         self.check()
-        if path not in {DETAIL_PATH, SAVE_PATH, STORES_PATH}:
+        if path not in {DETAIL_PATH, SAVE_PATH, STORES_PATH, "/PassProduct/CheckDelete", "/PassProduct/Delete"}:
             raise PassEditError("不允许的次卡接口")
         response = self.client._request("POST", self.origin + path,
             headers={"Referer": self.origin + "/PassProduct/Manage", "X-Requested-With": "XMLHttpRequest"}, data=data)
@@ -209,7 +209,8 @@ class PassEditorService:
         except (ValueError, UnicodeError):
             raise PassEditError("后台返回内容无法识别，请重新读取") from None
         if not isinstance(result, dict) or result.get("successed") is not True:
-            raise PassEditError("后台未接受请求，请检查门店权限及字段要求后重新读取")
+            message = result.get('msg') or result.get('MSG') if isinstance(result, dict) else None
+            raise PassEditError(str(message or "后台未接受请求，请检查门店权限及字段要求后重新读取"))
         return result
 
     def _detail(self, action: MarketingAction, store: str) -> dict:
@@ -242,6 +243,29 @@ class PassEditorService:
         return PassDraft(self.origin, store, action, query, detail, _store_options(stores),
             not _flag(html, "isOpenNewCommissionRule"), _flag(html, "isOpenPassProductPromotion"),
             _flag(html, "hasDurationInMinutes"), beauty)
+
+    def check_delete(self, draft: PassDraft, progress: Callable[[str], None]) -> str:
+        if self.uncertain or self.accepted or draft.origin != self.origin:
+            raise PassEditError('当前次卡编辑状态已失效，请重新读取')
+        progress('20% · 正在核对后台次卡及删除限制')
+        current = self.load(draft.query, draft.action)
+        if current.detail != draft.detail or current.store != draft.store:
+            raise PassEditError('后台次卡已变化，请重新读取后再删除')
+        result = self._post('/PassProduct/CheckDelete',
+            {'passProductId': dict(draft.action.identity)['data']})
+        return str(result.get('msg') or result.get('MSG') or '确认删除该次卡吗？此操作不可撤销。')
+
+    def delete(self, draft: PassDraft, progress: Callable[[str], None]) -> str:
+        if self.uncertain or self.accepted:
+            raise PassSaveUncertain('上次写入已提交或结果不确定，请重新查询核对')
+        warning = self.check_delete(draft, progress)
+        progress('65% · 正在提交删除')
+        self.uncertain = True
+        result = self._post('/PassProduct/Delete',
+            {'passProductId': dict(draft.action.identity)['data']})
+        self.accepted = True
+        progress('100% · 后台已确认删除')
+        return str(result.get('msg') or warning)
 
     def save(self, draft: PassDraft, changes: dict, progress: Callable[[str], None]) -> str:
         self.check()

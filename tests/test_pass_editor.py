@@ -46,6 +46,11 @@ def client_for() -> SimpleNamespace:
                 client.saves.append(payload)
                 client.detail.update(payload)
                 data = {'successed': True}
+            elif path == '/PassProduct/CheckDelete':
+                data = {'successed': True, 'msg': '后台检查通过，确认删除该次卡？'}
+            elif path == '/PassProduct/Delete':
+                client.saves.append({'deleted': kwargs['data']['passProductId']})
+                data = {'successed': True, 'msg': '次卡已删除'}
             else:
                 raise AssertionError(path)
             content = json.dumps(data, ensure_ascii=False)
@@ -67,6 +72,32 @@ class PassEditorContractTests(unittest.TestCase):
         detail = next(data for path, data in self.client.posts if path == DETAIL_PATH)
         self.assertEqual(detail, {'passProductId': '100', 'userId': '123'})
         self.assertTrue(all(call.args[1].startswith(self.client.account_origin) for call in self.client._request.call_args_list))
+
+    def test_delete_uses_backend_check_message_then_exact_id_and_never_replays(self):
+        messages = []
+        self.assertEqual(self.service.check_delete(self.draft, messages.append),
+                         '后台检查通过，确认删除该次卡？')
+        self.assertFalse(self.client.saves)
+        self.assertEqual(self.service.delete(self.draft, messages.append), '次卡已删除')
+        self.assertEqual(self.client.saves, [{'deleted': '100'}])
+        self.assertIn('/PassProduct/CheckDelete', [path for path, _ in self.client.posts])
+        self.assertIn('/PassProduct/Delete', [path for path, _ in self.client.posts])
+        with self.assertRaises(PassSaveUncertain):
+            self.service.delete(self.draft, messages.append)
+        self.assertEqual(len(self.client.saves), 1)
+
+    def test_check_delete_server_rejection_never_submits_delete(self):
+        original = self.client._request.side_effect
+        def request(method, url, **kwargs):
+            if url.endswith('/CheckDelete'):
+                return SimpleNamespace(status_code=200, url=url,
+                    content=json.dumps({'successed': False, 'msg': '该次卡不允许删除'}).encode('utf8'))
+            return original(method, url, **kwargs)
+        self.client._request.side_effect = request
+        with self.assertRaisesRegex(PassEditError, '不允许删除'):
+            self.service.delete(self.draft, Mock())
+        self.assertFalse(self.client.saves)
+        self.assertFalse(any(path == '/PassProduct/Delete' for path, _ in self.client.posts))
 
     def test_no_change_no_save_and_success_reads_back(self):
         notify = Mock()
@@ -171,6 +202,31 @@ class PassEditorNativeTests(unittest.TestCase):
         self.assertIn('pass', self.frame._marketing_tokens)
         self.assertNotIn('gift', self.frame._marketing_tokens)
         self.complete_pending()
+
+    def test_pass_editor_delete_cancel_is_safe_and_confirmed_delete_is_background(self):
+        from unittest.mock import patch
+        editor = self.open()
+        self.assertEqual(str(editor.delete_button['state']), 'normal')
+        with patch('tkinter.messagebox.askyesno', return_value=False) as confirm:
+            editor.delete()
+            check_work, check_done, _check_bad, check_progress = self.pending.pop()
+            check_done(check_work(check_progress))
+        confirm.assert_called_once()
+        self.assertFalse(self.client.saves)
+        self.assertFalse(any(path == '/PassProduct/Delete' for path, _ in self.client.posts))
+        with patch('tkinter.messagebox.askyesno', return_value=True):
+            editor.delete()
+            check_work, check_done, _check_bad, check_progress = self.pending.pop()
+            check_done(check_work(check_progress))
+        self.assertTrue(editor.busy)
+        self.assertEqual(str(editor.delete_button['state']), 'disabled')
+        work, done, _bad, progress = self.pending.pop()
+        result = work(progress)
+        self.assertEqual(editor.progress.get(), 100)
+        self.assertIn('删除', result)
+        done(result)
+        self.assertTrue(editor.dead)
+        self.assertEqual(self.client.saves[-1], {'deleted': dict(editor.action.identity)['data']})
 
     def test_stop_closes_editor_and_discards_late_callbacks(self):
         editor = self.open()

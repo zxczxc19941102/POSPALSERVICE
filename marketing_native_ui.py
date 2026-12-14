@@ -8,6 +8,7 @@ from tkinter import filedialog, messagebox, ttk
 from typing import Any, Callable, Iterator
 
 from marketing import PAGES
+from ui_icons import trash_images
 from report_table_ui import ReportTable
 from marketing_native import NativeDraft, NativeError, NativeMarketingService, NativeUncertain, server_message
 
@@ -62,6 +63,11 @@ class NativeMarketingWindow:
         buttons = ttk.Frame(footer); buttons.pack(fill='x')
         self.primary = ttk.Button(buttons, text='保存并写入', command=self.save, state='disabled', style='Primary.TButton')
         self.primary.pack(side='right')
+        self._trash_images = trash_images(self.window)
+        self.delete_button = ttk.Button(buttons, text='删除', command=self.delete, state='disabled', style='Danger.TButton',
+                                       image=(self._trash_images[0], 'disabled', self._trash_images[1]), compound='left')
+        if self._supports_delete():
+            self.delete_button.pack(side='right', padx=8)
         self.reload = ttk.Button(buttons, text='重新读取', command=self.load); self.reload.pack(side='left')
         ttk.Button(buttons, text='关闭', command=self.close).pack(side='right', padx=8)
         frame = ttk.Frame(self.window); frame.pack(fill='both', expand=True)
@@ -76,6 +82,13 @@ class NativeMarketingWindow:
         self.window.bind('<MouseWheel>', lambda e: self.canvas.yview_scroll(-int(e.delta / 120), 'units'))
         self.mode = 'activity' if action.control == 'shareCouponQrCode' else ('codes' if action.control in ('btnProduceCode', 'produceGiftPackageCode', 'btnCreateCard') else 'edit')
 
+    def _supports_delete(self) -> bool:
+        return ((self.kind in {'prepaid', 'shopping', 'privilege'} and self.action.control == 'btnEditRule')
+                or (self.kind == 'coupon' and self.action.control == 'btnEditPromotion')
+                or (self.kind == 'gift' and self.action.control == 'btnEdit')
+                or (self.kind == 'privilege' and self.action.control == 'btnDeleteRule')
+                or (self.kind == 'custom_code' and self.action.control == 'updateGroup'))
+
     def active(self) -> bool:
         return self.alive and self.valid()
 
@@ -84,6 +97,8 @@ class NativeMarketingWindow:
             return
         self.busy = True; self.epoch += 1; epoch = self.epoch
         self.primary.configure(state='disabled'); self.reload.configure(state='disabled')
+        if self._supports_delete():
+            self.delete_button.configure(state='disabled')
         self.status.set(label)
         self.freeze_form()
         def current() -> bool:
@@ -94,6 +109,7 @@ class NativeMarketingWindow:
             self.busy = False
             self.reload.configure(state='normal')
             self.restore_form()
+            self.update_delete_state()
             done(value)
         def bad(exc: Exception) -> None:
             if not current():
@@ -101,6 +117,7 @@ class NativeMarketingWindow:
             self.busy = False
             self.reload.configure(state='normal')
             self.restore_form()
+            self.update_delete_state()
             text = str(exc) if isinstance(exc, NativeError) else '后台请求未完成，请重新查询后再试'
             self.status.set(text)
             self.primary.configure(state='disabled' if self.service.uncertain or self.service.issued or self.mode == 'activity' or self.mode == 'codes' and (write or not self.context) else 'normal')
@@ -210,6 +227,7 @@ class NativeMarketingWindow:
         def ready() -> None:
             deleting = self.action.control == 'btnDeleteRule'
             self.primary.configure(text='确认删除' if deleting else '保存并写入', command=self.delete if deleting else self.save, state='disabled' if draft.write_block or deleting and self.service.committed else 'normal')
+            self.update_delete_state()
             self.status.set(draft.write_block or '资料已读取。修改后点击保存并写入；未修改不会提交。')
         self.batch(steps(), ready)
 
@@ -224,6 +242,32 @@ class NativeMarketingWindow:
                 value = matches[0]
             values[key] = value
         return values
+
+    def delete(self) -> None:
+        if (self.busy or not self.active() or not self.draft or not self._supports_delete()
+                or self.service.uncertain or self.service.deleted):
+            return
+        try:
+            warning = self.service.delete_warning(self.draft)
+        except NativeError as exc:
+            messagebox.showerror('服务器返回', str(exc), parent=self.window)
+            return
+        if not messagebox.askyesno('确认删除', warning, parent=self.window, icon='warning'):
+            return
+        if not self.active() or self.busy:
+            return
+        self.progress.set(0)
+        self.delete_button.configure(state='disabled')
+        self.job(lambda notify: self.service.delete_edit(self.draft, notify),
+                 self.deleted, '0% · 准备删除', write=True)
+
+    def update_delete_state(self) -> None:
+        enabled = self._supports_delete() and self.draft is not None and not self.service.uncertain and not self.service.deleted
+        self.delete_button.configure(state='normal' if enabled else 'disabled')
+
+    def deleted(self, _result: dict) -> None:
+        self.changed = True
+        self.close()
 
     def save(self) -> None:
         if self.busy or self.service.uncertain or not self.draft or self.draft.write_block:
@@ -391,17 +435,6 @@ class NativeMarketingWindow:
             self.status.set(server_message(data, '已制卡成功，新增卡数量：%s，激活卡数量：%s' % (data.get('newCardNum', '-'), data.get('activatedNum', '-'))))
             self.primary.configure(state='disabled')
         self.job(lambda _: self.service.import_cards(self.context, values, filename), done, '正在上传并制卡，请勿重复点击…', write=True)
-
-    def delete(self) -> None:
-        if self.busy or not self.draft or self.service.uncertain or self.service.committed:
-            return
-        if not messagebox.askyesno('确认删除', '确认删除该权益卡？\n%s' % self.draft.record.get('Name', ''), parent=self.window):
-            return
-        def done(data: dict) -> None:
-            self.changed = True
-            self.status.set(server_message(data, '后台已确认删除'))
-            self.close()
-        self.job(lambda progress: self.service.delete_privilege(self.draft, progress), done, '0% · 开始删除', write=True)
 
     def change_code_type(self) -> None:
         """Match official changeCodeType: hide and clear the inactive parameters."""

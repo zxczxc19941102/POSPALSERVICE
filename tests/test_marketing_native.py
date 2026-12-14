@@ -1,4 +1,4 @@
-﻿"""Synthetic contracts and real Tk heartbeat checks; no live issuance or browser startup."""
+"""Synthetic contracts and real Tk heartbeat checks; no live issuance or browser startup."""
 from __future__ import annotations
 
 from copy import deepcopy
@@ -75,7 +75,7 @@ def synthetic(kind: str, control: str = 'btnEditRule'):
             d['options'] = [{'text': '储值卡', 'value': '20,20'}]
         elif path.endswith('/LoadCasheirDDLJson'):
             d['cashierDDL'] = [{'text': '合成收银员', 'value': BIG}]
-        elif path.endswith('/DeleteRule'):
+        elif path.endswith(('/DeleteRule', '/DeletePromotionRule', '/PrepaidCard/Delete', '/ShoppingCard/Delete', '/GiftPackage/Delete')):
             c.writes.append((path, deepcopy(data)))
             if c.failure: raise c.failure
         elif path.endswith('/SaveGiftPackage'):
@@ -263,6 +263,65 @@ class MarketingNativeContractTests(unittest.TestCase):
                 with self.assertRaises(NativeUncertain): s.produce(ctx, fields)
                 self.assertEqual(len(c.writes), 1)
 
+    def test_editor_delete_uses_exact_backend_endpoint_payload_and_refuses_stale_record(self):
+        cases = [
+            ('prepaid', 'btnEditRule', '/PrepaidCard/Delete', {'id': PREPAID['id']}),
+            ('shopping', 'btnEditRule', '/ShoppingCard/Delete', {'id': SHOPPING['id']}),
+            ('privilege', 'btnEditRule', '/CustomerPrivilegeCard/DeleteRule',
+             {'userId': PRIVILEGE['UserId'], 'uid': PRIVILEGE['RuleUid']}),
+            ('coupon', 'btnEditPromotion', '/Promotion/DeletePromotionRule', {'ruleId': COUPON['id']}),
+            ('gift', 'btnEdit', '/GiftPackage/Delete', {'uid': GIFT['uid'], 'userid': str(GIFT['userId'])}),
+        ]
+        for kind, control, endpoint, expected in cases:
+            with self.subTest(kind=kind):
+                c, s = self.service(kind, control)
+                if kind == 'shopping': c.detail['allowSell'] = 0
+                snapshot = s.load_edit()
+                progress = Mock()
+                self.assertTrue(s.delete_edit(snapshot, progress))
+                self.assertEqual(c.writes, [(endpoint, expected)])
+                with self.assertRaises(NativeUncertain):
+                    s.delete_edit(snapshot, progress)
+                self.assertEqual(len(c.writes), 1)
+        c, s = self.service('shopping', 'btnEditRule')
+        c.detail['allowSell'] = 0
+        snapshot = s.load_edit(); c.detail['name'] = '服务器已变化'
+        with self.assertRaisesRegex(NativeError, '已变化'):
+            s.delete_edit(snapshot)
+        self.assertFalse(c.writes)
+
+    def test_delete_restrictions_cross_account_and_noneditor_actions(self):
+        c, service = self.service('shopping')
+        draft = service.load_edit()
+        with self.assertRaisesRegex(NativeError, '只有禁售'):
+            service.delete_edit(draft)
+        self.assertFalse(c.writes)
+        c, service = self.service('coupon', 'btnEditPromotion')
+        draft = service.load_edit()
+        draft.html += '<input id="hasEditPromotionAuth" value="False">'
+        with self.assertRaisesRegex(NativeError, '没有编辑'):
+            service.delete_edit(draft)
+        self.assertFalse(c.writes)
+        c, service = self.service('prepaid', 'btnCreateCard')
+        draft = service.load_edit()
+        with self.assertRaisesRegex(NativeError, '不允许删除'):
+            service.delete_edit(draft)
+        c, service = self.service('gift', 'btnEdit')
+        draft = service.load_edit(); c.account_origin = 'https://beta94.pospal.cn'
+        with self.assertRaises(NativeError): service.delete_edit(draft)
+        self.assertFalse(c.writes)
+
+    def test_each_editor_delete_timeout_locks_repeat(self):
+        for kind, control in [('prepaid','btnEditRule'), ('shopping','btnEditRule'),
+                              ('coupon','btnEditPromotion'), ('gift','btnEdit'), ('privilege','btnEditRule')]:
+            with self.subTest(kind=kind):
+                c, service = self.service(kind, control)
+                if kind == 'shopping': c.detail['allowSell'] = 0
+                draft = service.load_edit(); c.failure = TimeoutError('private request')
+                with self.assertRaises(NativeUncertain): service.delete_edit(draft)
+                with self.assertRaises(NativeUncertain): service.delete_edit(draft)
+                self.assertEqual(len(c.writes), 1)
+
     def test_activity_rejects_http_error_and_preserves_server_MSG(self):
         c, s = self.service('gift', 'shareCouponQrCode')
         original = c._request.side_effect
@@ -297,6 +356,131 @@ class MarketingNativeUITests(unittest.TestCase):
         for ident in self.app.tk.call('after', 'info'):
             self.app.after_cancel(ident)
         self.app.update()
+
+    def test_edit_window_exposes_confirmed_delete_button_for_supported_rule_editors(self):
+        for kind, control in [('prepaid','btnEditRule'),('shopping','btnEditRule'),
+                              ('privilege','btnEditRule'),('coupon','btnEditPromotion'),('gift','btnEdit')]:
+            with self.subTest(kind=kind):
+                c, editor = self.open_editor(kind, control)
+                if kind == 'shopping': c.detail['allowSell'] = 0
+                work, done, _bad = self.pending.pop(); done(work()); self.drain(lambda: not editor.busy)
+                self.assertEqual(str(editor.delete_button['state']), 'normal')
+                with patch('marketing_native_ui.messagebox.askyesno', return_value=False) as confirm:
+                    editor.delete()
+                confirm.assert_called_once()
+                self.assertFalse(c.writes)
+                editor.close(notify=False); self.editor = None
+
+    def test_each_edit_window_delete_confirm_updates_only_after_server_success(self):
+        for kind, control in [('prepaid','btnEditRule'), ('shopping','btnEditRule'),
+                              ('coupon','btnEditPromotion'), ('gift','btnEdit'), ('privilege','btnEditRule')]:
+            with self.subTest(kind=kind):
+                c, editor = self.open_editor(kind, control)
+                if kind == 'shopping': c.detail['allowSell'] = 0
+                work, done, _ = self.pending.pop(); done(work()); self.drain(lambda: not editor.busy)
+                with patch('marketing_native_ui.messagebox.askyesno', return_value=True): editor.delete()
+                work, done, _, progress = self.pending.pop()
+                self.assertFalse(c.writes)
+                result = work(progress); self.assertTrue(editor.alive)
+                done(result)
+                self.assertFalse(editor.alive); self.assertTrue(editor.changed)
+                self.assertEqual(len(c.writes), 1)
+                self.editor = None
+
+    def test_delete_timeout_button_disabled_and_slow_io_can_cancel_before_write(self):
+        c, editor = self.open_editor('gift', 'btnEdit')
+        work, done, _ = self.pending.pop(); done(work()); self.drain(lambda: not editor.busy)
+        with patch('marketing_native_ui.messagebox.askyesno', return_value=True): editor.delete()
+        work, _, bad, progress = self.pending.pop(); c.failure = TimeoutError()
+        try: work(progress)
+        except NativeUncertain as exc:
+            with patch('marketing_native_ui.messagebox.showerror'): bad(exc)
+        self.assertEqual(str(editor.delete_button['state']), 'disabled')
+        editor.close(notify=False); self.editor = None
+        c, editor = self.open_editor('gift', 'btnEdit')
+        work, done, _ = self.pending.pop(); done(work()); self.drain(lambda: not editor.busy)
+        original = c._request.side_effect
+        entered = threading.Event(); threads = []
+        def slow(*args, **kwargs):
+            threads.append(threading.get_ident()); entered.set(); time.sleep(.25)
+            return original(*args, **kwargs)
+        c._request.side_effect = slow
+        self.app.async_runner.submit_progress = self.real_submit
+        beats = []
+        def beat():
+            beats.append(time.monotonic())
+            if editor.alive: self.app.after(10, beat)
+        beat()
+        with patch('marketing_native_ui.messagebox.askyesno', return_value=True): editor.delete()
+        self.drain(entered.is_set)
+        end = time.monotonic() + .12
+        while time.monotonic() < end: self.app.update(); time.sleep(.002)
+        self.assertGreater(len(beats), 5)
+        gap = max(b-a for a,b in zip(beats, beats[1:]))
+        self.assertLess(gap, .16)
+        editor.cancel()
+        end = time.monotonic() + .4
+        while time.monotonic() < end: self.app.update(); time.sleep(.002)
+        self.assertFalse(c.writes); self.assertNotIn(threading.get_ident(), threads)
+        print('Marketing delete slow IO/cancel heartbeat max ms:', round(gap * 1000))
+
+    def test_privilege_row_delete_success_refreshes_only_current_module_and_stop_discards_late_callback(self):
+        from reports import ReportPage
+        from marketing_actions import MarketingRow
+        c, action, permission = synthetic('privilege', 'btnDeleteRule')
+        self.app.get_client = lambda: c
+        result = ReportPage(('name',), [MarketingRow(('权益卡 A',), actions=(action,))], 1)
+        state = {'query': MarketingQuery(), 'result': result}
+        self.frame._marketing_states['privilege'] = state
+        with patch('marketing_native.prepare_action', side_effect=permission), \
+             patch('tkinter.messagebox.askyesno', return_value=True), \
+             patch.object(self.frame, '_query_marketing') as refresh:
+            self.frame._marketing_action('privilege', '0', action)
+            self.frame._marketing_action('privilege', '0', action)
+            self.assertEqual(len(self.pending), 1)
+            work, good, _, progress = self.pending.pop(); good(work(progress))
+            refresh.assert_called_once_with('privilege', 1, navigation=True)
+            self.assertEqual(len(c.writes), 1)
+            refresh.reset_mock(); c.writes.clear()
+            self.frame._marketing_action('privilege', '0', action)
+            work, good, bad, progress = self.pending.pop()
+            self.frame._stop_marketing_pages()
+            with self.assertRaises(NativeError): work(progress)
+            with patch('tkinter.messagebox.showerror') as error:
+                good({}); bad(NativeError('迟到错误')); progress('迟到进度')
+                error.assert_not_called()
+            refresh.assert_not_called(); self.assertFalse(c.writes)
+
+    def test_row_delete_errors_show_server_msg_and_uncertain_cannot_repeat(self):
+        from reports import ReportPage
+        from marketing_actions import MarketingRow
+        c, action, permission = synthetic('privilege', 'btnDeleteRule')
+        self.app.get_client = lambda: c
+        result = ReportPage(('name',), [MarketingRow(('权益卡 A',), actions=(action,))], 1)
+        state = {'query': MarketingQuery(), 'result': result}
+        self.frame._marketing_states['privilege'] = state
+        with patch('marketing_native.prepare_action', side_effect=permission), \
+             patch('tkinter.messagebox.askyesno', return_value=True), \
+             patch('tkinter.messagebox.showerror') as error, \
+             patch('marketing_ui.MobileVerification') as browser:
+            self.frame._marketing_action('privilege', '0', action)
+            worker = self.frame._marketing_workers['privilege']
+            worker.uncertain = True
+            _, _, bad, _ = self.pending.pop()
+            bad(NativeUncertain('后台结果不确定'))
+            error.assert_called_once()
+            self.assertIn('后台结果不确定', error.call_args.args)
+            self.frame._marketing_action('privilege', '0', action)
+            self.assertFalse(self.pending); browser.assert_not_called()
+
+    def test_closing_editor_during_delete_confirmation_starts_no_work(self):
+        c, editor = self.open_editor('gift', 'btnEdit')
+        work, good, _ = self.pending.pop(); good(work()); self.drain(lambda: not editor.busy)
+        def confirm(*_args, **_kwargs):
+            editor.close(notify=False)
+            return True
+        with patch('marketing_native_ui.messagebox.askyesno', side_effect=confirm): editor.delete()
+        self.assertFalse(self.pending); self.assertFalse(c.writes)
 
     def test_rows_retain_variables_after_gc_and_minimum_size_does_not_lose_footer(self):
         c,editor=self.open_editor();work,done,bad,*_=self.pending.pop()
@@ -342,7 +526,7 @@ class MarketingNativeUITests(unittest.TestCase):
         routes = [('coupon', 'btnEditPromotion'), ('coupon', 'btnProduceCode'),
                   ('prepaid', 'btnEditRule'),
                   ('prepaid', 'btnCreateCard'), ('shopping', 'btnEditRule'),
-                  ('privilege', 'btnEditRule'), ('privilege', 'btnDeleteRule'),
+                  ('privilege', 'btnEditRule'),
                   ('gift', 'btnEdit'), ('gift', 'produceGiftPackageCode')]
         for kind, control in routes:
             with self.subTest(kind=kind, control=control):
@@ -359,6 +543,22 @@ class MarketingNativeUITests(unittest.TestCase):
                     self.assertNotIn(kind, self.frame._marketing_workers)
                     self.assertNotIn(kind, self.frame._marketing_tokens)
                     self.assertFalse(valid())
+
+    def test_privilege_row_delete_prompts_without_opening_detail_editor(self):
+        from reports import ReportPage
+        from marketing_actions import MarketingRow
+        _, action, _ = synthetic('privilege', 'btnDeleteRule')
+        result = ReportPage(('name',), [MarketingRow(('权益卡 A',), actions=(action,))], 1)
+        self.frame._marketing_states['privilege'] = {'query': MarketingQuery(), 'result': result}
+        with patch('tkinter.messagebox.askyesno', return_value=False) as confirm, \
+             patch('marketing_native_ui.NativeMarketingWindow') as editor, \
+             patch('marketing_ui.MobileVerification') as browser:
+            self.frame._marketing_action('privilege', '0', action)
+        confirm.assert_called_once()
+        editor.assert_not_called()
+        browser.assert_not_called()
+        self.assertFalse(self.pending)
+        self.assertFalse(self.pending)
 
     def test_codes_timeout_stays_locked_after_reload_and_table_query(self):
         c, editor = self.open_editor('gift', 'produceGiftPackageCode')

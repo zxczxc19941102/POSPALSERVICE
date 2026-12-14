@@ -5,6 +5,7 @@ import tkinter as tk
 from tkinter import ttk
 from typing import Callable, Iterator
 
+from ui_icons import trash_images
 from pass_editor import PassDraft, PassEditError, PassEditorService, PassSaveUncertain
 
 TIME_OPTIONS = (("不限制", 0), ("限制使用天数", 1), ("固定使用日期", 2), ("限制使用时长（分钟）", 3))
@@ -59,6 +60,11 @@ class PassEditorWindow:
         buttons = ttk.Frame(footer)
         buttons.pack(fill="x")
         ttk.Button(buttons, text="关闭", command=self.close).pack(side="right")
+        self._trash_images = trash_images(self.window)
+        self.delete_button = ttk.Button(buttons, text="删除", command=self.delete,
+                                        image=(self._trash_images[0], "disabled", self._trash_images[1]), compound="left",
+                                        style="Danger.TButton", state="disabled")
+        self.delete_button.pack(side="right", padx=8)
         self.save_button = ttk.Button(buttons, text="保存并写入", command=self.save, style="Primary.TButton", state="disabled")
         self.save_button.pack(side="right", padx=(0, 8))
         self.reload_button = ttk.Button(buttons, text="重新读取", command=self.load, state="disabled")
@@ -77,6 +83,7 @@ class PassEditorWindow:
             self.service.cancel()
             self.service = PassEditorService(self.client)
         self.save_button.configure(state="disabled")
+        self.delete_button.configure(state="disabled")
         self.reload_button.configure(state="disabled")
         self.status.set("正在读取后台次卡详情…")
         service = self.service
@@ -90,6 +97,7 @@ class PassEditorWindow:
                 self.progress.set(0)
                 self.status.set("\u8d44\u6599\u5df2\u8bfb\u53d6\uff0c\u4fee\u6539\u540e\u70b9\u51fb\u4fdd\u5b58\u5e76\u5199\u5165")
                 self.save_button.configure(state="normal")
+                self.delete_button.configure(state="normal")
                 self.reload_button.configure(state="normal")
             self.build(draft, rendered)
 
@@ -269,6 +277,7 @@ class PassEditorWindow:
         self.epoch += 1
         epoch = self.epoch
         self.save_button.configure(state="disabled")
+        self.delete_button.configure(state="disabled")
         self.reload_button.configure(state="disabled")
         # Freeze only the form while a snapshot is in flight; close/cancel stays usable.
         frozen = []
@@ -304,6 +313,7 @@ class PassEditorWindow:
                     widget.configure(state=state)
                 self.sync_fields()
                 self.save_button.configure(state="normal")
+                self.delete_button.configure(state="normal")
                 self.reload_button.configure(state="normal")
                 self.status.set("与上一次读取无差异，无需写入")
             else:
@@ -320,9 +330,68 @@ class PassEditorWindow:
             self.status.set(str(exc) if isinstance(exc, PassEditError) else "操作未完成，请重新读取核对后台结果")
             self.reload_button.configure(state="normal")
             self.save_button.configure(state="disabled" if self.service.uncertain or self.service.accepted else "normal")
+            self.delete_button.configure(state="disabled" if self.service.uncertain or self.service.accepted else "normal")
 
         self.host.app.async_runner.submit_progress(
             lambda notify: self.service.save(self.draft, changes, notify), done, failed, progress)
+
+    def delete(self) -> None:
+        if self.busy or not self.active() or self.draft is None or self.service.uncertain or self.service.accepted:
+            return
+        self.busy = True; self.epoch += 1; epoch = self.epoch
+        self.delete_button.configure(state='disabled'); self.save_button.configure(state='disabled')
+        self.reload_button.configure(state='disabled'); self.progress.set(0)
+        self.status.set('0% · 正在读取后台删除限制')
+
+        def valid() -> bool:
+            return self.active() and self.epoch == epoch
+
+        def progress(text: str) -> None:
+            if valid():
+                try: self.progress.set(int(text.split('%',1)[0]))
+                except ValueError: pass
+                self.status.set(text)
+
+        def checked(warning: str) -> None:
+            if not valid(): return
+            self.busy = False; self.reload_button.configure(state='normal')
+            from tkinter import messagebox
+            if not messagebox.askyesno('确认删除次卡', warning, parent=self.window, icon='warning'):
+                self.delete_button.configure(state='normal'); self.save_button.configure(state='normal')
+                self.status.set('已取消删除，后台次卡未变更')
+                return
+            if not valid():
+                return
+            self.busy=True; self.epoch+=1; new_epoch=self.epoch
+            self.delete_button.configure(state='disabled'); self.save_button.configure(state='disabled')
+            self.reload_button.configure(state='disabled'); self.progress.set(50)
+            self.status.set('50% · 正在再次核对并删除')
+            def write_valid() -> bool: return self.active() and self.epoch == new_epoch
+            def write_progress(text: str) -> None:
+                if write_valid():
+                    try: self.progress.set(max(self.progress.get(), int(text.split('%', 1)[0])))
+                    except ValueError: pass
+                    self.status.set(text)
+            def deleted(_result: str) -> None:
+                if write_valid(): self.saved=True; self.close()
+            def failed(exc: Exception) -> None:
+                if not write_valid(): return
+                self.busy=False; self.reload_button.configure(state='normal')
+                self.status.set(str(exc) if isinstance(exc,PassEditError) else '删除结果不确定，请重新读取后台核对')
+                if self.service.uncertain or self.service.accepted:
+                    self.delete_button.configure(state='disabled'); self.save_button.configure(state='disabled')
+                else:
+                    self.delete_button.configure(state='normal'); self.save_button.configure(state='normal')
+            self.host.app.async_runner.submit_progress(
+                lambda notify:self.service.delete(self.draft,notify), deleted, failed, write_progress)
+
+        def failed(exc: Exception) -> None:
+            if not valid(): return
+            self.busy=False; self.reload_button.configure(state='normal')
+            self.delete_button.configure(state='normal'); self.save_button.configure(state='normal')
+            self.status.set(str(exc) if isinstance(exc,PassEditError) else '删除条件读取失败，请重新查询')
+        self.host.app.async_runner.submit_progress(
+            lambda notify:self.service.check_delete(self.draft,notify), checked, failed, progress)
 
     def cancel(self) -> None:
         self.close()

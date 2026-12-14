@@ -340,16 +340,20 @@ class MarketingPanelMixin:
                 return
         except (ValueError, IndexError):
             return
+        if ((kind == 'privilege' and action.control == 'btnDeleteRule')
+                or (kind == 'custom_code' and action.control == 'deleteGroup')):
+            self._confirm_delete_marketing(kind, state, action)
+            return
         if kind == "pass" and action.control == "btnEditPassProduct":
             self._open_native_pass_editor(state, action)
             return
         if action.control == "shareCouponQrCode" and kind in {"coupon", "gift"}:
             self._precheck_marketing_activity(kind, state, action)
             return
-        if ((kind in {"prepaid", "shopping", "privilege"} and action.control == "btnEditRule")
+        if ((kind == 'custom_code' and action.control == 'updateGroup')
+                or (kind in {"prepaid", "shopping", "privilege"} and action.control == "btnEditRule")
                 or (kind == "coupon" and action.control in {"btnEditPromotion", "btnProduceCode", "shareCouponQrCode"})
                 or (kind == "prepaid" and action.control == "btnCreateCard")
-                or (kind == "privilege" and action.control == "btnDeleteRule")
                 or (kind == "gift" and action.control in {"btnEdit", "produceGiftPackageCode", "shareCouponQrCode"})):
             self._open_native_marketing(kind, state, action)
             return
@@ -437,6 +441,65 @@ class MarketingPanelMixin:
                 worker.cancel()
             widgets["button"].configure(state="normal")
             self._marketing_status["pass"].set("次卡编辑窗口未能打开，请重新查询后重试")
+
+    def _confirm_delete_marketing(self, kind: str, state: dict, action: MarketingAction) -> None:
+        from tkinter import messagebox
+        from marketing_native import NativeError, NativeMarketingService
+        if action in state.get('delete_uncertain', set()):
+            self._marketing_status[kind].set('删除结果不确定，请先重新查询后台核对，不可重复提交')
+            return
+        account_before_confirm = self._account_key()
+        warning = '确认删除该权益卡？' if kind == 'privilege' else '确认删除该分类？'
+        if not messagebox.askyesno('确认删除', warning,
+                                   parent=self.winfo_toplevel(), icon='warning'):
+            return
+        if (not self._logged_in or self._global_stopped or self._account_key() != account_before_confirm
+                or self._marketing_states.get(kind) is not state):
+            return
+        client, account = self.app.get_client(), self._account_key()
+        result = state.get('result')
+        if result is None:
+            return
+        service = NativeMarketingService(client, kind, state['query'], action,
+                                         result.page, result.page_size)
+        token = object()
+        self._marketing_workers[kind] = service
+        self._marketing_tokens[kind] = token
+        self._marketing_widgets[kind]['button'].configure(state='disabled')
+        self._marketing_status[kind].set(f'正在重新核对{PAGES[kind][0]}并删除…')
+
+        def valid() -> bool:
+            return (self._marketing_tokens.get(kind) is token and self._logged_in
+                    and not self._global_stopped and self._account_key() == account)
+
+        def finish(text: str, changed: bool) -> None:
+            if not valid():
+                return
+            self._marketing_workers.pop(kind, None)
+            self._marketing_tokens.pop(kind, None)
+            self._marketing_widgets[kind]['button'].configure(state='normal')
+            self._marketing_status[kind].set(text)
+            if changed:
+                self._query_marketing(kind, result.page, navigation=True)
+
+        def work(notify):
+            snapshot = service.load_edit()
+            return service.delete_edit(snapshot, notify)
+
+        def done(_value):
+            finish(f'100% · {PAGES[kind][0]}已由后台确认删除', True)
+
+        def failed(exc: Exception) -> None:
+            if not valid():
+                return
+            text = str(exc) if isinstance(exc, NativeError) else '删除未完成，请重新查询核对；不要重复提交'
+            if service.uncertain or service.committed:
+                state.setdefault('delete_uncertain', set()).add(action)
+            finish(text, False)
+            messagebox.showerror('服务器返回', text, parent=self.winfo_toplevel())
+
+        self.app.async_runner.submit_progress(work, done, failed,
+            lambda text: self._marketing_status[kind].set(text) if valid() else None)
 
     def _precheck_marketing_activity(self, kind: str, state: dict, action: MarketingAction) -> None:
         """Validate without a child window; open only a verified public activity URL."""
