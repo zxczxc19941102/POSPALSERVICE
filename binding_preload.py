@@ -182,5 +182,9 @@ class WarmProfileVerification(WarmBindingVerification):
                     preload=True, path='/Setting/Info', bounds=self.bounds, owner=self.owner)
 
     def _activation_payload(self, context: dict) -> dict:
-        return {'open': {key: context[key] for key in ('mode', 'edit_type') if key in context},
-                'bounds': self.bounds, 'owner': self.owner}
+        opening = {'mode': context['mode']} if 'mode' in context else {}
+        if context.get('mode') == 'binding' and 'edit_type' in context:
+            opening['edit_type'] = context['edit_type']
+        if context.get('mode') == 'profile':
+            opening['path'] = context.get('path', '/Setting/Info')
+        return {'open': opening, 'bounds': self.bounds, 'owner': self.owner}

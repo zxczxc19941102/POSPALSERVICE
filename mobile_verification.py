@@ -23,6 +23,7 @@ from profile_binding import BINDING_SAVED, allowed_navigation, allowed_write, bi
 OLD_SMS = '/Setting/GetOldVerifyCodeForUpdateMobileNO'
 NEW_SMS = '/Setting/GetVerifyCodeForUpdateMobileNO'
 WORKER_FLAG = '--mobile-verification'
+DIRECT_PROFILE_PATHS = frozenset({'/Setting/Info', '/Setting/Info?defaultAction=openAddress'})
 
 
 def checked_origin(origin: str) -> str:
@@ -350,6 +351,25 @@ def direct_profile_navigation_allowed(origin: str, url: str) -> bool:
     return target.scheme == 'https' and target.netloc == account.netloc
 
 
+def checked_direct_profile_path(path: str | None) -> str:
+    """Allow only the base account page or its official address-editor action."""
+    selected = path or '/Setting/Info'
+    if selected not in DIRECT_PROFILE_PATHS:
+        raise ValueError('不支持的后台资料直链')
+    return selected
+
+
+def navigate_direct_profile(core: Any, origin: str, path: str) -> str:
+    """Navigate an already-warmed WebView to one approved official profile action."""
+    target = checked_origin(origin) + checked_direct_profile_path(path)
+    current = urlsplit(str(core.Source))
+    destination = urlsplit(target)
+    if (current.scheme, current.netloc, current.path, current.query) != (destination.scheme,
+            destination.netloc, destination.path, destination.query):
+        core.Navigate(target)
+    return target
+
+
 def direct_profile_request_allowed(origin: str, url: str, method: str) -> bool:
     """Permit backend page actions only when they remain on this account origin."""
     verb = str(method).upper()
@@ -377,6 +397,8 @@ def run_worker(context: dict, *, inspect_only: bool = False, activation: queue.Q
                on_preloaded: Any = None, on_closed: Any = None) -> dict:
     """Child-process entry; WebView2 runs on its own main thread, not Tk's."""
     connect_test_desktop()
+    if context.get('mode') == 'profile':
+        checked_direct_profile_path(context.get('path'))
     import time
     import webview
     import clr  # Load pythonnet before importing its managed System namespace.
@@ -597,6 +619,13 @@ def run_worker(context: dict, *, inspect_only: bool = False, activation: queue.Q
         binding, direct_profile = mode == 'binding', mode == 'profile'
         context['mode'] = mode
         context['edit_type'] = edit_type
+        if direct_profile:
+            try:
+                context['path'] = checked_direct_profile_path(opening.get('path'))
+            except ValueError:
+                result['status'] = 'error'
+                stopped.set()
+                return
         phase['active'] = True
 
         def reveal() -> None:
@@ -610,6 +639,8 @@ def run_worker(context: dict, *, inspect_only: bool = False, activation: queue.Q
             native.Show()
             native.Activate()
             # Opening never waits for slow assets or an official validation request.
+            if direct_profile:
+                navigate_direct_profile(native.webview.CoreWebView2, origin, context['path'])
             if phase['ready'] and binding:
                 native.webview.CoreWebView2.ExecuteScriptAsync(native_binding_script(edit_type))
         window.native.Invoke(Action(reveal))

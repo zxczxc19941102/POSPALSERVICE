@@ -258,7 +258,8 @@ class BackendPanelMixin(CashierPermissionsMixin):
         bounds = self._profile_browser_bounds(root, 980, 720)
         try:
             context = {"origin": checked_origin(client.account_origin), "mode": "profile",
-                       "path": "/Setting/Info", "cookies": session_cookies(client),
+                       "path": "/Setting/Info?defaultAction=openAddress",
+                       "cookies": session_cookies(client),
                        "user_agent": client.UA, "native_direct": True}
             if not context["cookies"]:
                 raise ValueError("缺少登录会话")

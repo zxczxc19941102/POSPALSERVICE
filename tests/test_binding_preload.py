@@ -157,7 +157,7 @@ class PreloadUiTests(unittest.TestCase):
         result=work()
         browser_context=self.factory.return_value.run.call_args.args[0]
         self.assertEqual(browser_context['mode'],'profile')
-        self.assertEqual(browser_context['path'],'/Setting/Info')
+        self.assertEqual(browser_context['path'],'/Setting/Info?defaultAction=openAddress')
         self.assertEqual(browser_context['cookies'],context()['cookies'])
         self.assertEqual(result['info']['bound_mobile'],'SERVER')
         good(result)

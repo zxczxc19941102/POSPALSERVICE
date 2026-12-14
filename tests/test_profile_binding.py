@@ -17,12 +17,35 @@ import main
 from profile_binding import (BINDING_SAVED, COMMON_PATHS, EMAIL_PATHS, MOBILE_PATHS,
                              allowed_navigation, allowed_write, binding_script)
 from profile_edit import ProfileWriter
-from mobile_verification import MobileVerification
+from mobile_verification import (MobileVerification, checked_direct_profile_path,
+                                 direct_profile_navigation_allowed, navigate_direct_profile)
 
 ORIGIN = 'https://beta64.pospal.cn'
 
 
 class BindingContractTests(unittest.TestCase):
+    def test_address_editor_direct_action_is_navigated_on_the_same_origin(self):
+        address_path = '/Setting/Info?defaultAction=openAddress'
+        self.assertEqual(checked_direct_profile_path(address_path), address_path)
+        with self.assertRaises(ValueError):
+            checked_direct_profile_path('/Setting/Info?arbitrary=1')
+        self.assertTrue(direct_profile_navigation_allowed(ORIGIN, ORIGIN + address_path))
+
+        class FakeCore:
+            Source = ORIGIN + '/Setting/Info'
+            def __init__(self):
+                self.visited = []
+            def Navigate(self, target):
+                self.visited.append(target)
+
+        core = FakeCore()
+        expected = ORIGIN + address_path
+        self.assertEqual(navigate_direct_profile(core, ORIGIN, address_path), expected)
+        self.assertEqual(core.visited, [expected])
+        core.Source = expected
+        navigate_direct_profile(core, ORIGIN, address_path)
+        self.assertEqual(core.visited, [expected])
+
     def test_only_target_observed_write_routes_are_enabled(self):
         for path in COMMON_PATHS | MOBILE_PATHS:
             self.assertTrue(allowed_write(ORIGIN, ORIGIN + path, 'POST', 'mobileNO'))
@@ -176,7 +199,7 @@ class NativeBindingUiTests(unittest.TestCase):
         self.worker.run.return_value = '\u540e\u53f0\u8d44\u6599\u7a97\u53e3\u5df2\u5173\u95ed'
         result = work()
         self.assertEqual(self.worker.run.call_args.args[0]['mode'], 'profile')
-        self.assertEqual(self.worker.run.call_args.args[0]['path'], '/Setting/Info')
+        self.assertEqual(self.worker.run.call_args.args[0]['path'], '/Setting/Info?defaultAction=openAddress')
         self.assertEqual(self.worker.run.call_args.args[0]['origin'], ORIGIN)
         self.assertTrue(cookies.called)
         self.client.get_basic_profile.assert_called_once_with()
