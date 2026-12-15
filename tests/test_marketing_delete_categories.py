@@ -95,7 +95,7 @@ class CategoryDeleteUI(unittest.TestCase):
             result = ReportPage(('分类',), [MarketingRow(('分类 A',),actions=(action,))],1)
             self.frame._marketing_states['custom_code'] = {'query':MarketingQuery(),'result':result}
             with patch('marketing_native_ui.NativeMarketingWindow') as editor, \
-                 patch('marketing_ui.MobileVerification') as browser, \
+                 patch('mobile_verification.MobileVerification') as browser, \
                  patch('tkinter.messagebox.askyesno',return_value=False) as confirm:
                 self.frame._marketing_action('custom_code','0',action)
                 browser.assert_not_called()

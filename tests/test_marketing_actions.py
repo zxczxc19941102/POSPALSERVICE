@@ -117,66 +117,21 @@ class MarketingActionUI(unittest.TestCase):
         self.complete_pending()
         return self.frame._marketing_states[kind]['result'].rows[0].actions[0]
 
-    # Gift editing is now native; keep fallback WebView contracts covered with
-    # the existing combo-pass route, and test gift natively in test_marketing_revision.
-    def test_open_close_refresh_only_same_module_and_keep_original_query(self) -> None:
+    def test_unadapted_action_never_opens_a_foreground_webview(self) -> None:
         action = self.load('pass', 'btnEditPassProductCombo')
-        browser = Mock()
-        with patch('marketing_ui.MobileVerification', return_value=browser), patch('marketing_ui.session_cookies', return_value=[]):
+        with patch('mobile_verification.MobileVerification') as browser:
             self.frame._marketing_action('pass', '0', action)
-            self.frame._marketing_action('pass', '0', action)
-            self.assertEqual(len(self.pending), 1)
-            self.complete_pending()
-            self.assertEqual(len(self.pending), 1)  # scoped readback queued after close
-            context = browser.run.call_args.args[0]
-            self.assertEqual(context['path'], PAGES['pass'][1])
-            self.assertEqual(context['origin'], self.client.account_origin)
-            self.assertIn('pass', self.frame._marketing_tokens)
-            self.assertNotIn('shopping', self.frame._marketing_tokens)
-            self.complete_pending()
-        self.assertFalse(self.frame._marketing_workers)
+            browser.assert_not_called()
+        self.assertFalse(self.pending)
+        self.assertTrue(self.frame._marketing_status['pass'].get())
 
-    def test_stop_and_account_change_discard_late_editor_completion(self) -> None:
+    def test_global_stop_keeps_unadapted_actions_inert(self) -> None:
         action = self.load('pass', 'btnEditPassProductCombo')
-        with patch('marketing_ui.MobileVerification') as cls:
+        self.frame._global_stopped = True
+        with patch('mobile_verification.MobileVerification') as browser:
             self.frame._marketing_action('pass', '0', action)
-            work, good, bad, notify = self.pending.pop()
-            self.frame._stop_marketing_pages()
-            cls.return_value.cancel.assert_called_once()
-            good('late')
-            bad(RuntimeError('late'))
-            notify('late')
-            self.assertFalse(self.pending)
-            self.assertEqual(self.frame._marketing_status['pass'].get(), '后台操作已停止')
-
-    def test_slow_preflight_and_child_wait_keep_tk_responsive(self) -> None:
-        action = self.load('pass', 'btnEditPassProductCombo')
-        self.app.async_runner.submit_progress = self.real_submit
-        entered, release, finished = threading.Event(), threading.Event(), threading.Event()
-        thread_ids = []
-        def slow(*args):
-            thread_ids.append(threading.get_ident()); entered.set()
-            release.wait(2)
-            return {'kind': 'pass'}
-        browser = Mock()
-        browser.run.side_effect = lambda _c: finished.set()
-        beat = threading.Event()
-        self.app.after(20, beat.set)
-        with patch('marketing_ui.prepare_action', side_effect=slow), patch('marketing_ui.MobileVerification', return_value=browser), patch('marketing_ui.session_cookies', return_value=[]):
-            try:
-                start = time.perf_counter()
-                self.frame._marketing_action('pass', '0', action)
-                self.assertLess(time.perf_counter() - start, .12)
-                self.assertTrue(entered.wait(1))
-                self.drain(beat.is_set, timeout=.15)
-                start = time.perf_counter()
-                self.frame._stop_marketing_pages()
-                self.assertLess(time.perf_counter() - start, .12)
-                release.set()
-                self.drain(finished.is_set)
-                self.assertNotIn(threading.get_ident(), thread_ids)
-            finally:
-                release.set()
+            browser.assert_not_called()
+        self.assertFalse(self.pending)
 
     def test_links_hit_exact_record_with_scroll_and_remain_virtualized(self) -> None:
         import tkinter as tk

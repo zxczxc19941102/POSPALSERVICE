@@ -10,8 +10,7 @@ from marketing import MarketingPageUnavailable, PAGES
 from marketing_query import MarketingQuery, MarketingReader, STATUS_OPTIONS
 from report_table_ui import EMPTY_REPORT_TEXT
 from marketing_table_ui import MarketingTable
-from marketing_actions import MarketingAction, prepare_action
-from mobile_verification import MobileVerification, checked_origin, session_cookies
+from marketing_actions import MarketingAction
 from reports import ReportPage
 
 
@@ -103,9 +102,14 @@ class MarketingPanelMixin:
         self._marketing_widgets: dict[str, dict] = {}
         self._marketing_states: dict[str, dict] = {}
         self._marketing_jobs: dict[str, str] = {}
+        self._marketing_tab_kinds: dict[str, str] = {}
+        self._marketing_auto_query_kinds = frozenset(
+            {"pass", "coupon", "prepaid", "shopping", "privilege", "gift"}
+        )
         for kind, (title, _path) in PAGES.items():
             page = ttk.Frame(self.marketing_pane, padding=8)
             self.marketing_pane.add(page, text=title)
+            self._marketing_tab_kinds[str(page)] = kind
             page.columnconfigure(0, weight=1)
             page.rowconfigure(2, weight=1)
             toolbar = MarketingFilterBar(page)
@@ -184,6 +188,21 @@ class MarketingPanelMixin:
                 size.grid(row=0, column=3, padx=5)
                 widgets["page_size"] = size
                 ttk.Label(footer, text="条/页（下次查询）").grid(row=0, column=4)
+
+        # Bind physical user navigation only; Tk can emit NotebookTabChanged while
+        # widgets are being constructed, which must not launch background requests.
+        self.marketing_pane.bind("<ButtonRelease-1>", self._marketing_tab_changed, add="+")
+        for sequence in ("<KeyRelease-Left>", "<KeyRelease-Right>", "<KeyRelease-Home>", "<KeyRelease-End>"):
+            self.marketing_pane.bind(sequence, self._marketing_tab_changed, add="+")
+
+    def _marketing_tab_changed(self, _event: tk.Event | None = None) -> None:
+        """Refresh the selected supported marketing list when its tab is opened."""
+        try:
+            kind = self._marketing_tab_kinds.get(self.marketing_pane.select(), "")
+        except tk.TclError:
+            return
+        if kind in self._marketing_auto_query_kinds and self._logged_in and not self._global_stopped:
+            self._query_marketing(kind)
 
     def _marketing_choices(self, kind: str, key: str, choices: list[tuple[str, str]]) -> None:
         widgets = self._marketing_widgets[kind]
@@ -357,53 +376,11 @@ class MarketingPanelMixin:
                 or (kind == "gift" and action.control in {"btnEdit", "produceGiftPackageCode", "shareCouponQrCode"})):
             self._open_native_marketing(kind, state, action)
             return
-        account, client = self._account_key(), self.app.get_client()
-        root = self.winfo_toplevel()
-        browser = MobileVerification(self._profile_browser_bounds(root, 980, 720), root.winfo_id())
-        self._marketing_workers[kind] = browser
-        widgets = self._marketing_widgets[kind]
-        widgets["button"].configure(state="disabled")
-        self._marketing_status[kind].set("正在核对后台操作权限…")
-
-        def valid() -> bool:
-            return (self._marketing_workers.get(kind) is browser and self._logged_in
-                    and not self._global_stopped and self._account_key() == account)
-
-        def work(notify):
-            # Use a separate reader so a cancelled/late preflight cannot mutate
-            # the active result state or another account's cached metadata.
-            operation = prepare_action(MarketingReader(client), kind, state["query"],
-                                       result.page, result.page_size, action)
-            notify("正在打开所选记录的后台操作…")
-            context = {"mode": "marketing", "origin": checked_origin(client.account_origin),
-                       "path": PAGES[kind][1], "cookies": session_cookies(client),
-                       "user_agent": client.UA, "title": PAGES[kind][0] + " · " + action.label,
-                       "marketing_action": operation}
-            return browser.run(context)
-
-        def done(_message):
-            if not valid():
-                return
-            self._marketing_workers.pop(kind, None)
-            widgets["button"].configure(state="normal")
-            # Even closing without saving reloads only this submodule, preserving
-            # its criteria and coupon page; never announce unverified success.
-            self._query_marketing(kind, result.page, navigation=True)
-
-        def failed(exc):
-            if not valid():
-                return
-            self._marketing_workers.pop(kind, None)
-            widgets["button"].configure(state="normal")
-            text = str(exc) if isinstance(exc, MarketingPageUnavailable) else "后台操作未完成，请重新查询核对；不要重复提交"
-            self._marketing_status[kind].set(text)
-            self._set_status(text, error=True)
-
-        def progress(text):
-            if valid():
-                self._marketing_status[kind].set(text)
-
-        self.app.async_runner.submit_progress(work, done, failed, progress)
+        # Unknown backend actions never fall back to a foreground WebView.
+        label = action.label or "\u8be5\u64cd\u4f5c"
+        text = f"{label}\u6682\u672a\u5b8c\u6210\u8f6f\u4ef6\u5185\u9002\u914d\uff0c\u5df2\u963b\u6b62\u6253\u5f00\u540e\u53f0\u7f51\u9875\uff1b\u5f53\u524d\u5217\u8868\u4e0e\u5df2\u652f\u6301\u64cd\u4f5c\u4e0d\u53d7\u5f71\u54cd"
+        self._marketing_status[kind].set(text)
+        self._set_status(text, error=True)
 
     def _open_native_pass_editor(self, state: dict, action: MarketingAction) -> None:
         """Open immediately; read/save callbacks remain account/token scoped."""
@@ -502,10 +479,9 @@ class MarketingPanelMixin:
             lambda text: self._marketing_status[kind].set(text) if valid() else None)
 
     def _precheck_marketing_activity(self, kind: str, state: dict, action: MarketingAction) -> None:
-        """Validate without a child window; open only a verified public activity URL."""
+        """Validate an activity in the background without opening a browser window."""
         from marketing_native import NativeError, NativeMarketingService
         from tkinter import messagebox
-        import webbrowser
         client, account = self.app.get_client(), self._account_key()
         result, token = state['result'], object()
         service = NativeMarketingService(client, kind, state['query'], action, result.page, result.page_size)
@@ -527,19 +503,9 @@ class MarketingPanelMixin:
             text = str(exc) if isinstance(exc, NativeError) else '活动链接校验失败，请稍后重试'
             finish(text)
             messagebox.showerror('服务器返回', text, parent=self.winfo_toplevel())
-        def checked(activity: dict) -> None:
-            if not valid():
-                return
-            self._marketing_status[kind].set('后台服务已开启，正在打开活动页面…')
-            # Browser dispatch is potentially blocking shell/registry IO, never Tk work.
-            # Tests mock this dispatch: background probes never open a real browser.
-            def open_page() -> bool:
-                service.check()
-                return webbrowser.open(activity['url'], new=2)
-            def opened(ok: bool) -> None:
-                if valid():
-                    finish('已打开活动页面' if ok else '系统浏览器未能打开活动页面')
-            self.app.async_runner.submit(open_page, opened, failed)
+        def checked(_activity: dict) -> None:
+            if valid():
+                finish('\u540e\u53f0\u670d\u52a1\u5df2\u5f00\u542f\uff1b\u4e3a\u907f\u514d\u7f51\u9875\u5f39\u7a97\u62a2\u5360\u524d\u53f0\uff0c\u672a\u81ea\u52a8\u6253\u5f00\u6d3b\u52a8\u9875\u9762')
         self.app.async_runner.submit(service.activity, checked, failed)
 
     def _open_native_marketing(self, kind: str, state: dict, action: MarketingAction) -> None:

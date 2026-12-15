@@ -115,6 +115,30 @@ class MarketingWorkspaceTests(unittest.TestCase):
         self.assertIn("\u672a\u67e5\u8be2\u5230\u7b26\u5408\u6761\u4ef6\u7684\u8bb0\u5f55",
                       self.frame._marketing_status["custom_code"].get())
 
+    def test_opening_each_requested_marketing_tab_triggers_one_default_query(self) -> None:
+        expected = {"pass", "coupon", "prepaid", "shopping", "privilege", "gift"}
+        self.assertEqual(self.frame._marketing_auto_query_kinds, expected)
+        calls = []
+        self.frame._query_marketing = lambda kind: calls.append(kind)
+        for kind in expected:
+            page = next(path for path, mapped in self.frame._marketing_tab_kinds.items() if mapped == kind)
+            self.frame.marketing_pane.select(page)
+            self.frame._marketing_tab_changed()
+        self.assertCountEqual(calls, expected)
+        self.assertEqual(len(calls), len(expected))
+
+    def test_marketing_tab_auto_query_respects_login_and_global_stop(self) -> None:
+        calls = []
+        self.frame._query_marketing = lambda kind: calls.append(kind)
+        self.frame.marketing_pane.select(next(path for path, kind in self.frame._marketing_tab_kinds.items() if kind == "gift"))
+        self.frame._global_stopped = True
+        self.frame._marketing_tab_changed()
+        self.assertFalse(calls)
+        self.frame._global_stopped = False
+        self.frame._logged_in = False
+        self.frame._marketing_tab_changed()
+        self.assertFalse(calls)
+
     def test_global_stop_cancels_open_marketing_worker(self) -> None:
         worker = Mock()
         self.frame._marketing_workers["gift"] = worker

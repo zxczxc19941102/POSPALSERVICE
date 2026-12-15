@@ -462,7 +462,7 @@ class MarketingNativeUITests(unittest.TestCase):
         with patch('marketing_native.prepare_action', side_effect=permission), \
              patch('tkinter.messagebox.askyesno', return_value=True), \
              patch('tkinter.messagebox.showerror') as error, \
-             patch('marketing_ui.MobileVerification') as browser:
+             patch('mobile_verification.MobileVerification') as browser:
             self.frame._marketing_action('privilege', '0', action)
             worker = self.frame._marketing_workers['privilege']
             worker.uncertain = True
@@ -533,7 +533,7 @@ class MarketingNativeUITests(unittest.TestCase):
                 _, action, _ = synthetic(kind, control)
                 result = ReportPage(('name',), [MarketingRow(('value',), actions=(action,))], 1)
                 self.frame._marketing_states[kind] = {'query': MarketingQuery(), 'result': result}
-                with patch('marketing_native_ui.NativeMarketingWindow') as cls, patch('marketing_ui.MobileVerification') as browser:
+                with patch('marketing_native_ui.NativeMarketingWindow') as cls, patch('mobile_verification.MobileVerification') as browser:
                     self.frame._marketing_action(kind, '0', action)
                     self.frame._marketing_action(kind, '0', action)
                     cls.assert_called_once(); cls.return_value.load.assert_called_once(); browser.assert_not_called()
@@ -552,7 +552,7 @@ class MarketingNativeUITests(unittest.TestCase):
         self.frame._marketing_states['privilege'] = {'query': MarketingQuery(), 'result': result}
         with patch('tkinter.messagebox.askyesno', return_value=False) as confirm, \
              patch('marketing_native_ui.NativeMarketingWindow') as editor, \
-             patch('marketing_ui.MobileVerification') as browser:
+             patch('mobile_verification.MobileVerification') as browser:
             self.frame._marketing_action('privilege', '0', action)
         confirm.assert_called_once()
         editor.assert_not_called()

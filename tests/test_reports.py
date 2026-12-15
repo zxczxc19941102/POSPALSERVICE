@@ -409,13 +409,17 @@ class ReportUiTests(TestCase):
 class SilentEntryTests(TestCase):
     def test_input_isolation_only_for_explicit_smoke_entry(self) -> None:
         with patch.object(main.sys,'argv',['app','--silent-smoke','result.json']), \
+             patch.object(main,'_suppress_native_smoke_error_dialogs') as suppress, \
+             patch.object(main,'_attach_silent_smoke_station') as attach, \
              patch.object(main,'_prepare_silent_input') as isolate, \
              patch.object(main,'run_silent_self_test',return_value=0) as smoke, \
              patch.object(main,'App') as app:
             with self.assertRaises(SystemExit):
                 main.main()
+            suppress.assert_called_once_with()
+            attach.assert_called_once_with()
             isolate.assert_called_once_with()
-            smoke.assert_called_once_with('result.json')
+            smoke.assert_called_once_with('result.json', station_verified=True)
             app.assert_not_called()
 
     def test_normal_app_keeps_chinese_input_unchanged(self) -> None:

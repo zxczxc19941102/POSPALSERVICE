@@ -2,6 +2,9 @@
 from __future__ import annotations
 
 import ctypes
+import contextlib
+import importlib.util
+import io
 import os
 from pathlib import Path
 import subprocess
@@ -92,6 +95,40 @@ class SilentExecutionTests(unittest.TestCase):
         self.assertIn('test_marketing_live_read.py', selected)
         with self.assertRaises(ValueError):
             selected_test_files('missing_test_file.py')
+
+
+    def test_smoke_entrypoint_fails_closed_without_silent_flag(self) -> None:
+        """A bare smoke invocation cannot start or focus the packaged GUI."""
+        root = Path(__file__).resolve().parents[1]
+        source = root / "build_assets" / "smoke_test.py"
+        spec = importlib.util.spec_from_file_location("smoke_test_isolated_entry", source)
+        self.assertIsNotNone(spec)
+        self.assertIsNotNone(spec.loader)
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = module.main(["not-launched.exe"])
+        self.assertEqual(result, 2)
+        self.assertIn("Foreground smoke testing is disabled", output.getvalue())
+        text = source.read_text(encoding="utf-8-sig")
+        for forbidden in ("SetForegroundWindow", "BringWindowToTop", "SW_RESTORE", "ImageGrab"):
+            self.assertNotIn(forbidden, text)
+
+    def test_compiled_smoke_uses_station_validation_and_job_containment(self) -> None:
+        root = Path(__file__).resolve().parents[1]
+        text = (root / "build_assets" / "silent_smoke.py").read_text(encoding="utf-8-sig")
+        self.assertIn("with isolated_desktop()", text)
+        self.assertIn("POSPAL_TEST_STATION", text)
+        self.assertIn("POSPAL_TEST_DESKTOP", text)
+        self.assertIn("_ProcessJob(process)", text)
+        self.assertNotIn("SW_HIDE", text)
+
+    def test_compiled_smoke_app_refuses_missing_station_before_tk(self) -> None:
+        import main
+        with patch.dict(os.environ, {"POSPAL_TEST_STATION": "", "POSPAL_TEST_DESKTOP": ""}):
+            with self.assertRaisesRegex(RuntimeError, "noninteractive test station"):
+                main._attach_silent_smoke_station()
 
     def test_native_crash_ui_is_disabled_and_existing_flags_are_preserved(self) -> None:
         api = Mock()

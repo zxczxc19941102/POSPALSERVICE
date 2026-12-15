@@ -178,7 +178,7 @@ class PassEditorNativeTests(unittest.TestCase):
         self.frame._query_marketing('pass')
         self.complete_pending()
         action = self.frame._marketing_states['pass']['result'].rows[0].actions[0]
-        with patch('marketing_ui.MobileVerification') as browser:
+        with patch('mobile_verification.MobileVerification') as browser:
             self.frame._marketing_action('pass', '0', action)
             browser.assert_not_called()
         editor = self.frame._marketing_workers['pass']

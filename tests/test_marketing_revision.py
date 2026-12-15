@@ -198,19 +198,16 @@ class RevisedNativeUI(unittest.TestCase):
             good({'url': 'https://synthetic-store.pospal.cn/m/accountv4', 'name': 'synthetic'})
             self.assertFalse(self.pending); browser.assert_not_called()
 
-    def test_activity_opens_only_after_success_and_dispatches_off_main_thread(self):
+    def test_activity_success_is_verified_without_opening_foreground_browser(self):
         action = self._activity_state()
-        with patch('webbrowser.open', return_value=True) as browser:
+        with patch('webbrowser.open') as browser:
             self.frame._marketing_action('gift', '0', action)
-            work, good, bad = self.pending.pop()
-            url = 'https://synthetic-store.pospal.cn/m/accountv4?redirect=giftPackageDetail&uid=123'
-            good({'url': url, 'name': 'synthetic'})
+            _work, good, _bad = self.pending.pop()
+            good({'url': 'https://synthetic-store.pospal.cn/m/accountv4?uid=123', 'name': 'synthetic'})
             browser.assert_not_called()
-            dispatch, opened, failed = self.pending.pop()
-            result = []
-            thread = threading.Thread(target=lambda: result.append(dispatch())); thread.start(); thread.join(2)
-            opened(result[0]); browser.assert_called_once_with(url, new=2)
-            self.assertNotIn('gift', self.frame._marketing_workers)
+        self.assertFalse(self.pending)
+        self.assertTrue(self.frame._marketing_status['gift'].get())
+        self.assertNotIn('gift', self.frame._marketing_workers)
 
     def test_privilege_delete_confirm_cancel_does_not_write(self):
         c, editor = self.open_editor('privilege', 'btnDeleteRule')

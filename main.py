@@ -3352,7 +3352,7 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
     # ---------------- 行业编辑 ----------------
 
     def _on_first_changed(self):
-        """有后台其它选项时固定该项；其余类目保留原有处理。"""
+        """Populate backend-provided secondary options without locking a choice."""
         first = self.first_var.get()
         options = SECOND_LEVEL.get(first)
         if not options or first in NO_SECOND_LEVEL:
@@ -3360,20 +3360,19 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
             self.second_cb.config(values=[], state="disabled")
             self.second_var.set("")
             return
+
         self._second_map = {text: value for text, value in options}
+        self.second_cb.config(values=list(self._second_map), state="readonly")
+
+        # Keep the current backend value when editing its primary industry.
+        # For a newly selected primary, retain the backend Other default but keep it selectable.
+        current_first = self.info.get("current_industry", "")
+        current_second = self.info.get("second_industry", "")
+        default = next((text for text, value in options
+                        if first == current_first and value == current_second), "")
         other = industry_other_option(first)
-        if other is not None:
-            self.second_cb.config(values=[other[0]], state="disabled")
-            self.second_var.set(other[0])
-            return
-        self.second_cb.config(values=list(self._second_map.keys()),
-                              state="readonly")
-        current = self.info.get("second_industry", "")
-        default = ""
-        for text, value in options:
-            if value and value == current:
-                default = text
-                break
+        if not default and first != current_first and other is not None:
+            default = other[0]
         self.second_var.set(default or options[0][0])
 
     def _enter_edit(self):
@@ -3393,7 +3392,7 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self._sync_trial_button()
         self.view_frame.pack_forget()
         self.edit_frame.pack(fill="x", padx=10, pady=10)
-        self._set_status("编辑行业：二级提供“其它/其他”时固定该项；保存后重新读取后台")
+        self._set_status("编辑行业：二级行业可按后台选项选择；保存后重新读取后台")
 
     def _exit_edit(self):
         if not self._editing:
@@ -3414,12 +3413,14 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
             self._set_status("请先登录后再修改行业", error=True)
             return
         first = self.first_var.get()
-        # Enforce the locked backend value at submission as well as in the UI.
-        other = industry_other_option(first)
-        second_value = other[1] if other is not None else self._second_map.get(self.second_var.get(), "")
         if not first:
             self._set_status("请先选择一级行业", error=True)
             return
+        selected_second = self.second_var.get()
+        if self._second_map and selected_second not in self._second_map:
+            self._set_status("请选择有效的二级行业", error=True)
+            return
+        second_value = self._second_map.get(selected_second, "")
         self._busy = True
         self.save_btn.config(state="disabled", text="保存中...")
         self._sync_trial_button()
@@ -3594,7 +3595,7 @@ class App(tk.Tk):
         threading.Thread(target=worker, daemon=True, name="preheat").start()
 
 
-def run_silent_self_test(report_path: str) -> int:
+def run_silent_self_test(report_path: str, *, station_verified: bool = False) -> int:
     """离线验证打包后的真实控件；使用明确标记的模拟数据，不登录或修改后台。"""
     class SelfTestClient:
         """仅在专用自检入口构造，正常启动不使用此对象。"""
@@ -3635,7 +3636,9 @@ def run_silent_self_test(report_path: str) -> int:
             self.claimed = True
             return {"successed": True, "msg": "离线自检模拟成功"}
 
-    report = {"mode": "hidden-offline-compiled-gui", "RESULT": "FAIL"}
+    report = {"mode": "offline-compiled-gui", "RESULT": "FAIL"}
+    if station_verified:
+        report["PASS_noninteractive_station"] = True
     app = None
     try:
         app = App(silent_smoke=True)
@@ -3729,13 +3732,37 @@ def _prepare_silent_input() -> None:
         raise RuntimeError("无法隔离自检线程输入法，保持发布门禁失败")
 
 
+def _suppress_native_smoke_error_dialogs() -> None:
+    """Suppress OS crash dialogs only in the dedicated offline smoke process."""
+    if sys.platform != "win32":
+        return
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.SetErrorMode.argtypes = [ctypes.c_uint]
+    kernel.SetErrorMode.restype = ctypes.c_uint
+    flags = 0x0001 | 0x0002 | 0x8000
+    previous = kernel.SetErrorMode(flags)
+    kernel.SetErrorMode(previous | flags)
+
+
+def _attach_silent_smoke_station() -> None:
+    """Require and attach the explicitly supplied noninteractive station before Tk."""
+    if sys.platform != "win32":
+        raise RuntimeError("Isolated executable smoke testing requires Windows.")
+    if not os.environ.get("POSPAL_TEST_STATION") or not os.environ.get("POSPAL_TEST_DESKTOP"):
+        raise RuntimeError("A verified noninteractive test station is required; no UI was started.")
+    from mobile_verification import connect_test_desktop
+    connect_test_desktop()
+
+
 def main():
     if sys.argv[1:] == ["--mobile-verification"]:
         from mobile_verification import worker_main
         raise SystemExit(worker_main())
     if len(sys.argv) == 3 and sys.argv[1] == "--silent-smoke":
+        _suppress_native_smoke_error_dialogs()
+        _attach_silent_smoke_station()
         _prepare_silent_input()
-        raise SystemExit(run_silent_self_test(sys.argv[2]))
+        raise SystemExit(run_silent_self_test(sys.argv[2], station_verified=True))
     App().mainloop()
 
 

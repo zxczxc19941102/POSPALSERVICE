@@ -1,37 +1,50 @@
-"""通过独立EXE的专用隐藏自检入口验收，隔离配置且不触碰后台数据。"""
+"""Verify the packaged application on a verified noninteractive Windows station."""
 from __future__ import annotations
 
-import ctypes as c
-from ctypes import wintypes as w
 import json
 import os
 from pathlib import Path
 import shutil
 import subprocess
+import sys
 import tempfile
-import threading
 import time
+from typing import Any
 
 import psutil
 
 
-def run_silent(exe: str, timeout: float = 60) -> dict:
-    """复制到空目录，清理Python环境后运行隐藏自检，验证真实打包代码。"""
+ROOT = Path(__file__).resolve().parents[1]
+TESTS_DIR = ROOT / "tests"
+for source_dir in (ROOT, TESTS_DIR):
+    if str(source_dir) not in sys.path:
+        sys.path.insert(0, str(source_dir))
+
+from run_tests_silent import isolated_desktop, suppress_native_error_dialogs
+from mobile_verification import _ProcessJob, worker_startupinfo
+
+
+def run_silent(exe: str, timeout: float = 60) -> dict[str, Any]:
+    """Run the offline EXE self-check in an OS-named, noninteractive station.
+
+    The child must attach and validate the actual station before it creates Tk.
+    Job Object containment ensures only this smoke process tree is terminated.
+    """
     if os.name != "nt":
-        raise RuntimeError("此EXE验证需要Windows")
-    user = c.WinDLL("user32", use_last_error=True)
-    callback_type = c.WINFUNCTYPE(w.BOOL, w.HWND, w.LPARAM)
-    user.EnumWindows.argtypes = [callback_type, w.LPARAM]
-    user.IsWindowVisible.argtypes = [w.HWND]
-    user.GetClassNameW.argtypes = [w.HWND, w.LPWSTR, c.c_int]
-    user.GetWindowThreadProcessId.argtypes = [w.HWND, c.POINTER(w.DWORD)]
-    process = None
-    known: dict[int, psutil.Process] = {}
-    report = {"RESULT": "FAIL", "mode": "hidden-offline-compiled-gui"}
+        raise RuntimeError("The packaged EXE smoke check requires Windows.")
+    executable = Path(exe).resolve(strict=True)
+    if not executable.is_file():
+        raise ValueError("The packaged executable was not found.")
+
+    suppress_native_error_dialogs()
+    report: dict[str, Any] = {
+        "RESULT": "FAIL",
+        "mode": "offline-exe-on-noninteractive-station",
+    }
     with tempfile.TemporaryDirectory(prefix="pospal_exe_smoke_") as folder:
         directory = Path(folder)
-        target = directory / Path(exe).name
-        shutil.copy2(exe, target)
+        target = directory / executable.name
+        shutil.copy2(executable, target)
         result_file = directory / "compiled_self_test.json"
         env = {key: value for key, value in os.environ.items()
                if not key.upper().startswith("PYTHON")}
@@ -42,65 +55,70 @@ def run_silent(exe: str, timeout: float = 60) -> dict:
             profile = directory / key
             profile.mkdir()
             env[key] = str(profile)
-        startup = subprocess.STARTUPINFO()
-        startup.dwFlags = subprocess.STARTF_USESHOWWINDOW
-        startup.wShowWindow = subprocess.SW_HIDE
-        flags = subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS
-        visible = False
-        visible_classes: set[str] = set()
+
+        process: subprocess.Popen[bytes] | None = None
+        job: _ProcessJob | None = None
+        known: dict[int, psutil.Process] = {}
         started = time.monotonic()
-        try:
-            process = subprocess.Popen([str(target), "--silent-smoke", str(result_file)],
-                                       cwd=directory, env=env, startupinfo=startup,
-                                       creationflags=flags)
-            known[process.pid] = psutil.Process(process.pid)
-            sleeper = threading.Event()
-            while process.poll() is None and time.monotonic() - started < timeout:
+        with isolated_desktop() as (station, desktop):
+            env["POSPAL_TEST_STATION"] = station
+            env["POSPAL_TEST_DESKTOP"] = desktop
+            startup = worker_startupinfo()
+            try:
+                process = subprocess.Popen(
+                    [str(target), "--silent-smoke", str(result_file)],
+                    cwd=directory,
+                    env=env,
+                    startupinfo=startup,
+                    creationflags=subprocess.CREATE_NO_WINDOW | subprocess.BELOW_NORMAL_PRIORITY_CLASS,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                )
+                known[process.pid] = psutil.Process(process.pid)
                 try:
-                    for child in psutil.Process(process.pid).children(recursive=True):
-                        known[child.pid] = child
-                except psutil.Error:
-                    pass
+                    job = _ProcessJob(process)
+                except BaseException:
+                    process.kill()
+                    process.communicate(timeout=10)
+                    raise
 
-                @callback_type
-                def inspect(hwnd: int, _param: int) -> bool:
-                    nonlocal visible
-                    pid = w.DWORD()
-                    user.GetWindowThreadProcessId(hwnd, c.byref(pid))
-                    if pid.value in known and user.IsWindowVisible(hwnd):
-                        visible = True
-                        class_name = c.create_unicode_buffer(256)
-                        user.GetClassNameW(hwnd, class_name, len(class_name))
-                        # Class only: titles may contain private account or store information.
-                        visible_classes.add(class_name.value)
-                    return True
+                deadline = started + timeout
+                while process.poll() is None and time.monotonic() < deadline:
+                    try:
+                        for child in psutil.Process(process.pid).children(recursive=True):
+                            known[child.pid] = child
+                    except psutil.Error:
+                        pass
+                    time.sleep(0.04)
 
-                user.EnumWindows(inspect, 0)
-                sleeper.wait(0.04)
-            if process.poll() is None:
-                raise RuntimeError("隐藏EXE自检超时")
-            if not result_file.exists():
-                raise RuntimeError("EXE未输出自检报告，exit=" + str(process.returncode))
-            report = json.loads(result_file.read_text(encoding="utf-8"))
-            report["elapsed_ms"] = round((time.monotonic() - started) * 1000)
-            report["exit_code"] = process.returncode
-            report["PASS_exit_zero"] = process.returncode == 0
-            report["PASS_no_visible_windows"] = not visible
-            report["visible_window_classes"] = sorted(visible_classes)
-            _gone, alive = psutil.wait_procs(list(known.values()), timeout=3)
-            report["PASS_no_residual_process"] = not alive
-            report["failed_checks"] = [name for name, value in report.items()
-                                       if name.startswith("PASS_") and not value]
-            report["RESULT"] = "PASS" if not report["failed_checks"] else "FAIL"
-            return report
-        finally:
-            for child in reversed(list(known.values())):
-                try:
-                    if child.is_running():
-                        child.kill()
-                        child.wait(timeout=5)
-                except psutil.Error:
-                    pass
-            if process is not None and process.poll() is None:
-                process.kill()
-                process.wait(timeout=5)
+                if process.poll() is None:
+                    raise TimeoutError("The isolated executable smoke check timed out.")
+                stdout, stderr = process.communicate(timeout=5)
+                if not result_file.is_file():
+                    details = (stderr or stdout or b"").decode("utf-8", "replace")[-1200:]
+                    raise RuntimeError("The isolated executable did not produce a self-check report. " + details)
+
+                report = json.loads(result_file.read_text(encoding="utf-8"))
+                report["elapsed_ms"] = round((time.monotonic() - started) * 1000)
+                report["exit_code"] = process.returncode
+                report["PASS_exit_zero"] = process.returncode == 0
+                report["PASS_noninteractive_station"] = bool(report.get("PASS_noninteractive_station"))
+                gone, alive = psutil.wait_procs(list(known.values()), timeout=2)
+                report["PASS_no_residual_process"] = not alive
+                report["failed_checks"] = [name for name, value in report.items()
+                                           if name.startswith("PASS_") and not value]
+                report["RESULT"] = "PASS" if not report["failed_checks"] else "FAIL"
+                return report
+            finally:
+                if job is not None:
+                    job.close()
+                if process is not None and process.poll() is None:
+                    process.kill()
+                    process.communicate(timeout=5)
+                for child in reversed(list(known.values())):
+                    try:
+                        if child.is_running():
+                            child.kill()
+                            child.wait(timeout=5)
+                    except (psutil.Error, OSError):
+                        pass
