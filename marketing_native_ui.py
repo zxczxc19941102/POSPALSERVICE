@@ -1,6 +1,7 @@
 """Cancellable native marketing editors, issuance dialogs and readable code tables."""
 from __future__ import annotations
 
+from contextlib import contextmanager
 from datetime import date, timedelta
 import tkinter as tk
 import time
@@ -20,6 +21,33 @@ class NativeCodeTable(ReportTable):
         super().__init__(master, **kwargs)
         self._numeric_chars = frozenset('0123456789-/:. ')
         self._numeric_width = max(self._font.measure(char) for char in self._numeric_chars) + 1
+
+    def _schedule(self) -> None:
+        if getattr(self, '_appending', False):
+            self._append_pending = True
+            return
+        super()._schedule()
+
+    @contextmanager
+    def append_batch(self) -> Iterator[None]:
+        """Append offscreen rows without repainting the same viewport per batch.
+
+        Keep the scroll region current so scrolling during a load still works.
+        Ordinary scrolling, resizing, selection and visible appends repaint as before.
+        """
+        begin = self._offsets[-1]
+        self._appending, self._append_pending = True, False
+        try:
+            yield
+        finally:
+            self._appending = False
+            if self._append_pending:
+                if begin <= self.canvasy(self.winfo_height()):
+                    super()._schedule()
+                else:
+                    width = max(sum(self._widths()), self.winfo_width())
+                    height = max(self._offsets[-1], self.winfo_height())
+                    tk.Canvas.configure(self, scrollregion=(0, 0, width, height))
 
     def _wrap(self, value: str, width: int) -> tuple[str, ...]:
         # Conservative glyph bound: longer/non-numeric text still uses the exact
@@ -481,16 +509,17 @@ class NativeMarketingWindow:
             if not self.active() or self.epoch != epoch:
                 return
             deadline = time.perf_counter() + .002
-            for _ in range(64):
-                try:
-                    index, row = next(rows)
-                except StopIteration:
-                    self.busy = False
-                    self.status.set('共%d条记录' % len(result['rows']) if result['rows'] else '未查询到符合条件的记录')
-                    self.primary.configure(state='disabled' if self.service.uncertain or self.service.issued else 'normal'); return
-                self.table.insert('', 'end', iid=str(index), values=row.values)
-                if time.perf_counter() >= deadline:
-                    break
+            with self.table.append_batch():
+                for _ in range(64):
+                    try:
+                        index, row = next(rows)
+                    except StopIteration:
+                        self.busy = False
+                        self.status.set('共%d条记录' % len(result['rows']) if result['rows'] else '未查询到符合条件的记录')
+                        self.primary.configure(state='disabled' if self.service.uncertain or self.service.issued else 'normal'); return
+                    self.table.insert('', 'end', iid=str(index), values=row.values)
+                    if time.perf_counter() >= deadline:
+                        break
             self.schedule(insert)
         insert()
 

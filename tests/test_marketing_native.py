@@ -646,6 +646,13 @@ class MarketingNativeUITests(unittest.TestCase):
               'main-thread CPU during gap ms:', round((cpu_stamps[slow_index+1]-cpu_stamps[slow_index])*1000),
               'max viewport paint ms:', round(max(paint_times, default=0)*1000))
         self.assertLess(gap, .16)
+        # Appending 10000 rows must not repaint the unchanged top viewport
+        # after every batch. The bottom remains reachable after loading.
+        self.assertLess(len(paint_times), 30)
+        editor.table.yview_moveto(1.0)
+        self.app.update()
+        self.assertGreater(editor.table.canvasy(0), 1000)
+        self.assertLess(editor.table._rendered_rows, 50)
         editor.show_table({'columns': ('code', 'seq'), 'rows': rows, 'log_ids': []})
         self.assertTrue(editor._after_ids)
         editor.cancel()

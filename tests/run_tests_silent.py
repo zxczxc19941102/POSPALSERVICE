@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parents[1]
 DESKTOP_ACCESS = 0x000F01FF
 STATION_ACCESS = 0x000F037F
 STATION_TEST_FILES = frozenset({'test_webview_responsiveness.py', 'test_marketing_webview.py',
-                                'test_marketing_live_read.py', 'test_silent_execution.py'})
+                                'test_marketing_live_read.py', 'test_marketing_create_contract_live.py', 'test_silent_execution.py'})
 
 
 def suppress_native_error_dialogs() -> None:

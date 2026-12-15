@@ -48,7 +48,7 @@ class SilentExecutionTests(unittest.TestCase):
 
     def test_all_real_probes_refuse_unsafe_station_before_webview_import(self) -> None:
         root = Path(__file__).resolve().parent
-        for script in ("webview_response_probe.py", "marketing_webview_probe.py", "marketing_live_read_probe.py"):
+        for script in ("webview_response_probe.py", "marketing_webview_probe.py", "marketing_live_read_probe.py", "marketing_create_contract_probe.py"):
             with self.subTest(script=script):
                 # A no-GUI guard probe requests WinSta0 and must
                 # reject it before any CLR/WebView import or window creation.

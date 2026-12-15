@@ -12,6 +12,7 @@ from report_table_ui import EMPTY_REPORT_TEXT
 from marketing_table_ui import MarketingTable
 from marketing_actions import MarketingAction
 from reports import ReportPage
+from marketing_create import CREATE_KINDS, CREATE_LABELS, create_entry
 
 
 class MarketingFilterBar(ttk.Frame):
@@ -50,14 +51,15 @@ class MarketingFilterBar(ttk.Frame):
         width = self.winfo_width()
         if width <= 1:
             return
-        sizes = [(item.winfo_reqwidth(), item.winfo_reqheight()) for item in self._items]
+        items = [item for item in self._items if not getattr(item, "_marketing_hidden", False)]
+        sizes = [(item.winfo_reqwidth(), item.winfo_reqheight()) for item in items]
         key = (width, tuple(sizes))
         if key == self._layout_key:
             return
         self._layout_key = key
         rows: list[list[tuple[tk.Widget, int, int]]] = [[]]
         used = 0
-        for item, (requested, height) in zip(self._items, sizes):
+        for item, (requested, height) in zip(items, sizes):
             item_width = min(requested, width)
             next_width = used + (self.GAP if rows[-1] else 0) + item_width
             if rows[-1] and next_width > width:
@@ -159,6 +161,13 @@ class MarketingPanelMixin:
                                 command=lambda k=kind: self._query_marketing(k))
             toolbar.add(button)
             widgets["button"] = button
+            if kind in CREATE_KINDS:
+                create = ttk.Button(toolbar, text=CREATE_LABELS[kind], style="Primary.TButton",
+                                    command=lambda k=kind: self._open_marketing_create(k), state="disabled")
+                # Keep the control in the responsive toolbar but hide it until an
+                # authenticated HTML snapshot confirms the official permission.
+                widgets["create"] = create
+                widgets["create_visible"] = False
             table_frame = ttk.Frame(page)
             table_frame.grid(row=2, column=0, sticky="nsew")
             table_frame.rowconfigure(0, weight=1)
@@ -249,6 +258,8 @@ class MarketingPanelMixin:
         self._cancel_marketing_render(kind)
         widgets["render_token"] = None
         widgets["button"].configure(state="disabled")
+        if "create" in widgets:
+            widgets["create"].configure(state="disabled")
         for key in ("previous", "next"):
             if key in widgets:
                 widgets[key].configure(state="disabled")
@@ -274,6 +285,9 @@ class MarketingPanelMixin:
             if kind == "coupon":
                 self._marketing_choices(kind, "coupon_type", [("全部类型", "")] + context.coupon_types)
             self._marketing_states[kind] = {"reader": reader, "query": query, "result": result}
+            self._sync_marketing_create(kind, "", verified_label=getattr(reader, "_native_create_label", ""))
+            if hasattr(self, "_marketing_create_uncertain"):
+                self._marketing_create_uncertain.discard((account, kind))
             self._render_marketing(kind, result, account)
 
         def failed(exc: Exception) -> None:
@@ -281,6 +295,7 @@ class MarketingPanelMixin:
                 return
             self._marketing_tokens.pop(kind, None)
             self._marketing_states[kind] = {}
+            self._sync_marketing_create(kind, "")
             widgets["button"].configure(state="normal")
             text = (str(exc) if isinstance(exc, MarketingPageUnavailable)
                     else "查询失败：网络超时、连接异常或任务已停止，请重试或重新登录")
@@ -291,8 +306,13 @@ class MarketingPanelMixin:
             if valid():
                 self._marketing_status[kind].set(text)
 
-        self.app.async_runner.submit_progress(
-            lambda notify: reader.query(kind, query, page, size, notify), done, failed, progress)
+        def query_task(notify):
+            result = reader.query(kind, query, page, size, notify)
+            # Official pages can exceed 200 KB. Parse the entry in the worker,
+            # never inside the Tk callback that paints the query result.
+            reader._native_create_label = create_entry(reader.context_html.get(kind, ""), kind)
+            return result
+        self.app.async_runner.submit_progress(query_task, done, failed, progress)
 
     def _render_marketing(self, kind: str, result: ReportPage, account: str) -> None:
         widgets = self._marketing_widgets[kind]
@@ -342,6 +362,75 @@ class MarketingPanelMixin:
                     text = EMPTY_REPORT_TEXT + "；" + text
                 self._marketing_status[kind].set(text)
         batch()
+
+    def _sync_marketing_create(self, kind: str, html: str, *, verified_label: str | None = None) -> None:
+        """Show only official account-authorized entry, never infer from record edit."""
+        widgets = self._marketing_widgets[kind]
+        button = widgets.get("create")
+        if button is None:
+            return
+        label = create_entry(html, kind) if verified_label is None else verified_label
+        if not isinstance(label, str):
+            label = ""
+        toolbar = widgets["toolbar"]
+        if label and not widgets["create_visible"]:
+            toolbar.add(button)
+            widgets["create_visible"] = True
+        button._marketing_hidden = not bool(label)
+        if not label:
+            button.place_forget()
+        toolbar._layout_key = ()
+        toolbar._schedule_layout()
+        button.configure(text=label or CREATE_LABELS[kind], state="normal" if label else "disabled")
+
+    def _open_marketing_create(self, kind: str) -> None:
+        """Native independent create workflow. All permission/option IO is async."""
+        if not self._logged_in:
+            self._set_status("请先登录", error=True)
+            return
+        if (kind not in CREATE_KINDS or self._global_stopped or kind in self._marketing_tokens
+                or kind in self._marketing_workers or kind in self._marketing_jobs):
+            return
+        state = self._marketing_states.get(kind, {})
+        reader = state.get("reader")
+        # The query worker already parsed the official page. Rechecking here
+        # would block Tk on large HTML; service.load revalidates asynchronously.
+        label = getattr(reader, "_native_create_label", "") if reader else ""
+        if label != CREATE_LABELS.get(kind):
+            self._set_status("请先查询并确认当前账号具有官方新增权限", error=True)
+            return
+        from marketing_create_ui import NativeMarketingCreateWindow
+        account, token = self._account_key(), object()
+        client = self.app.get_client()
+        self._marketing_tokens[kind] = token
+        widgets = self._marketing_widgets[kind]
+        widgets["button"].configure(state="disabled")
+        widgets["create"].configure(state="disabled")
+        page = state["result"].page
+        def valid() -> bool:
+            return (self._marketing_tokens.get(kind) is token and self._logged_in
+                    and not self._global_stopped and self._account_key() == account)
+        def closed(changed: bool) -> None:
+            if not valid():
+                return
+            self._marketing_tokens.pop(kind, None)
+            self._marketing_workers.pop(kind, None)
+            widgets["button"].configure(state="normal")
+            widgets["create"].configure(state="normal")
+            if changed:
+                self._query_marketing(kind, page, navigation=True)
+        try:
+            editor = NativeMarketingCreateWindow(self, client, kind, state["query"], valid, closed)
+            self._marketing_workers[kind] = editor
+            editor.start()
+        except Exception:
+            worker = self._marketing_workers.pop(kind, None)
+            if worker:
+                worker.cancel()
+            self._marketing_tokens.pop(kind, None)
+            widgets["button"].configure(state="normal")
+            widgets["create"].configure(state="normal")
+            self._set_status("新增窗口未能初始化，请重新查询", error=True)
 
     def _marketing_action(self, kind: str, iid: str, action: MarketingAction) -> None:
         """Capture UI geometry now; permission reads and process waits stay off Tk."""
@@ -561,6 +650,8 @@ class MarketingPanelMixin:
             self._cancel_marketing_render(kind)
             widgets["render_token"] = None
             widgets["button"].configure(state="normal")
+            if "create" in widgets:
+                widgets["create"].configure(state="normal" if widgets.get("create_visible") and not getattr(widgets["create"], "_marketing_hidden", False) else "disabled")
             for key in ("previous", "next"):
                 if key in widgets:
                     widgets[key].configure(state="disabled")
@@ -571,6 +662,7 @@ class MarketingPanelMixin:
         self._stop_marketing_pages()
         for kind, widgets in self._marketing_widgets.items():
             self._marketing_states[kind] = {}
+            self._sync_marketing_create(kind, "")
             tree = widgets["tree"]
             tree.delete(*tree.get_children())
             tree.configure(columns=())
