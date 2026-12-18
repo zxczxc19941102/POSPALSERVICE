@@ -50,7 +50,6 @@ class PassEditorWindow:
         body_item = self.canvas.create_window(0, 0, anchor="nw", window=self.body)
         self.body.bind("<Configure>", lambda _event: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", lambda event: self.canvas.itemconfigure(body_item, width=event.width))
-        self.window.bind("<MouseWheel>", lambda event: self.canvas.yview_scroll(-int(event.delta / 120), "units"))
         self.loading = ttk.Label(self.body, text="正在读取后台数据，请稍候…")
         self.loading.pack(expand=True)
         footer = ttk.Frame(self.window, padding=(12, 6, 12, 12))

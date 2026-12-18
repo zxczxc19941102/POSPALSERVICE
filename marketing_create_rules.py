@@ -15,12 +15,12 @@ PRIVILEGE_SAVE = '/CustomerPrivilegeCard/SaveRule'
 def coupon_fields(F, common, html):
     """Other official types stay visible but cannot submit without their own rule editor."""
     from marketing_create import YES_NO, LIMITS
-    fields=[*common,F('name','优惠券名称',required=True),F('couponType','优惠券类型','choice','',()),
+    fields=[*common,F('name','优惠券名称',required=True),F('couponType','优惠券类型','choice','',(),required=True),
         F('makeStartDate','领券开始日期','date',required=True,section='时间设置'),
         F('makeEndDate','领券结束日期','date',required=True,section='时间设置'),
         F('couponDateType','可用时间','choice',0,(('固定日期',0),),section='时间设置'),
-        F('startDate','可用开始日期','date',section='时间设置',when=('couponDateType',(0,))),
-        F('endDate','可用结束日期','date',section='时间设置',when=('couponDateType',(0,))),
+        F('startDate','可用开始日期','date',required=True,section='时间设置',when=('couponDateType',(0,))),
+        F('endDate','可用结束日期','date',required=True,section='时间设置',when=('couponDateType',(0,))),
         F('avaliableDays','有效天数','int',required=True,section='时间设置',when=('couponDateType',(1,2))),
         F('beginDays','领券后第几天可用','int',required=True,section='时间设置',when=('couponDateType',(1,))),
         F('beginTimeType','有效期计算方式','choice',0,(('按日期',0),),section='时间设置',when=('couponDateType',(1,))),

@@ -28,6 +28,7 @@ import threading
 import time
 import tkinter as tk
 from ui_themes import PALETTES, ThemeManager
+from ui_scroll import install_mousewheel_support
 from html.parser import HTMLParser
 from tkinter import messagebox, ttk
 from tkinter import font as tkfont
@@ -3502,6 +3503,7 @@ class App(tk.Tk):
         self.protocol("WM_DELETE_WINDOW", self._on_close)
         self._exit_confirmation_active = False
         self.bind_all("<Escape>", self._on_escape, add="+")
+        install_mousewheel_support(self)
 
         # 启动即进入主界面：登录区在右上角，未登录则功能锁定
         self.main_frame = MainFrame(self)

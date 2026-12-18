@@ -93,7 +93,6 @@ class PermissionWindow:
         self.body_id = self.canvas.create_window((0, 0), window=self.body, anchor="nw")
         self.body.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(self.body_id, width=e.width))
-        self.window.bind("<MouseWheel>", self._wheel, add="+")
         self.notice = tk.StringVar(master=self.window, value="正在读取官网权限与参数，请稍候…")
         ttk.Label(right, textvariable=self.notice, foreground="#536477", wraplength=720, padding=(0, 8)).pack(fill="x")
         progress_row = ttk.Frame(outer, padding=(0, 5, 0, 0))

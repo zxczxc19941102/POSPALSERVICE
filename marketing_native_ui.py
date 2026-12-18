@@ -107,7 +107,6 @@ class NativeMarketingWindow:
         item = self.canvas.create_window(0, 0, anchor='nw', window=self.body)
         self.body.bind('<Configure>', lambda _: self.canvas.configure(scrollregion=self.canvas.bbox('all')))
         self.canvas.bind('<Configure>', lambda event: self.canvas.itemconfigure(item, width=event.width))
-        self.window.bind('<MouseWheel>', lambda e: self.canvas.yview_scroll(-int(e.delta / 120), 'units'))
         self.mode = 'activity' if action.control == 'shareCouponQrCode' else ('codes' if action.control in ('btnProduceCode', 'produceGiftPackageCode', 'btnCreateCard') else 'edit')
 
     def _supports_delete(self) -> bool:

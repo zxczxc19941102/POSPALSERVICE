@@ -28,6 +28,8 @@ class NativeMarketingCreateWindow:
         self.choices: dict[str, tuple] = {}
         self.controls: dict[str, Any] = {}
         self.rows: dict[str, Any] = {}
+        self.field_labels: dict[str, ttk.Label] = {}
+        self.validation_labels: dict[str, ttk.Label] = {}
         self.child_windows: set[tk.Toplevel] = set()
         self.after_ids: set[str] = set()
         self.window = tk.Toplevel(host)
@@ -35,6 +37,15 @@ class NativeMarketingCreateWindow:
         host._place_child_window(self.window, 780, 720)
         self.window.minsize(640, 500)
         self.window.protocol('WM_DELETE_WINDOW', self.close)
+        style = ttk.Style(self.window)
+        style.configure('Invalid.TEntry', foreground='#F56C6C', fieldbackground='#FFF5F5',
+                        bordercolor='#F56C6C', lightcolor='#F56C6C', darkcolor='#F56C6C')
+        style.map('Invalid.TEntry', bordercolor=[('focus', '#F56C6C')],
+                  lightcolor=[('focus', '#F56C6C')], darkcolor=[('focus', '#F56C6C')])
+        style.configure('Invalid.TCombobox', foreground='#F56C6C', fieldbackground='#FFF5F5',
+                        bordercolor='#F56C6C', lightcolor='#F56C6C', darkcolor='#F56C6C')
+        style.map('Invalid.TCombobox', bordercolor=[('focus', '#F56C6C')],
+                  lightcolor=[('focus', '#F56C6C')], darkcolor=[('focus', '#F56C6C')])
         self.window.bind('<Escape>', lambda _e: self.close() or 'break')
         self.status = tk.StringVar(master=self.window, value='正在读取官方新增权限与表单…')
         self.progress = tk.DoubleVar(master=self.window, value=0)
@@ -158,13 +169,18 @@ class NativeMarketingCreateWindow:
         row.pack(fill='x', pady=4)
         row.columnconfigure(1, weight=1)
         self.rows[field.key] = row
-        ttk.Label(row, text=('* ' if field.required else '') + field.label, width=23, anchor='e').grid(row=0, column=0, padx=(0, 12), sticky='ne')
+        label = ttk.Label(row, text=('* ' if field.required else '') + field.label, width=23, anchor='e')
+        label.grid(row=0, column=0, padx=(0, 12), sticky='ne')
+        self.field_labels[field.key] = label
         var = tk.StringVar(master=self.window)
         self.variables[field.key] = var
         if field.kind == 'choice':
-            self.choices[field.key] = field.choices
-            var.set(next((label for label, value in field.choices if value == field.default), ''))
-            control = ttk.Combobox(row, textvariable=var, state='readonly', values=[label for label, _ in field.choices])
+            choices = field.choices
+            if field.required and not any(value == field.default for _, value in choices):
+                choices = (('\u8bf7\u9009\u62e9' + field.label, ''), *choices)
+            self.choices[field.key] = choices
+            var.set(next((label for label, value in choices if value == field.default), ''))
+            control = ttk.Combobox(row, textvariable=var, state='readonly', values=[label for label, _ in choices])
         elif field.kind in ('stores','product','category','categories'):
             self.picked[field.key] = []
             var.set('未选择' if field.kind != 'category' else '无')
@@ -176,6 +192,9 @@ class NativeMarketingCreateWindow:
             control = ttk.Entry(row, textvariable=var)
         control.grid(row=0, column=1, sticky='ew')
         self.controls[field.key] = control
+        warning = ttk.Label(row, text='', foreground='#F56C6C')
+        warning.grid(row=1, column=1, sticky='w', pady=(3, 0))
+        self.validation_labels[field.key] = warning
         var.trace_add('write', lambda *_: self.sync_states())
         self.sync_states()
 
@@ -202,15 +221,40 @@ class NativeMarketingCreateWindow:
         blocked = not self.draft or bool(self.draft.write_block)
         unsupported_coupon = self.kind == 'coupon' and values.get('couponType') not in ('', '10')
         locked = self.busy or self.service.state not in ('idle', 'rejected')
-        self.save_button.configure(state='disabled' if locked or blocked or unsupported_coupon or len(self.fields) != len(self.draft.fields) else 'normal')
-        if unsupported_coupon and not self.busy:
-            self.status.set('当前仅支持已核验的全场抵现券，所选券类型的新增规则尚未适配。')
+        missing: dict[str, str] = {}
+        for key, field in self.fields.items():
+            active = field.when is None or values.get(field.when[0]) in field.when[1]
+            value = values.get(key)
+            if active and field.required and (value is None or not str(value).strip()):
+                missing[key] = field.label + '\u4e0d\u80fd\u4e3a\u7a7a'
+            if active and field.kind in ('money', 'int') and str(value or '').strip():
+                try:
+                    positive(value, field.label, integer=field.kind == 'int', zero=field.kind == 'money')
+                except NativeError as exc:
+                    missing[key] = str(exc)
+            warning = self.validation_labels.get(key)
+            label = self.field_labels.get(key)
+            if warning is not None:
+                warning.configure(text=missing.get(key, ''))
+            if label is not None:
+                label.configure(foreground='#F56C6C' if key in missing else '')
+            control = self.controls.get(key)
+            if control is not None and key in missing and isinstance(control, (ttk.Entry, ttk.Combobox)):
+                control.configure(style='Invalid.TCombobox' if field.kind == 'choice' else 'Invalid.TEntry')
+            elif control is not None and isinstance(control, (ttk.Entry, ttk.Combobox)):
+                control.configure(style='TCombobox' if field.kind == 'choice' else 'TEntry')
+        ready = not missing and not locked and not blocked and not unsupported_coupon and len(self.fields) == len(self.draft.fields)
+        self.save_button.configure(state='normal' if ready else 'disabled')
+        if missing and not self.busy:
+            self.status.set('\u8bf7\u5148\u5b8c\u5584\u6807\u7ea2\u5b57\u6bb5\u540e\u518d\u4fdd\u5b58')
+        elif unsupported_coupon and not self.busy:
+            self.status.set('\u5f53\u524d\u4ec5\u652f\u6301\u5df2\u6838\u9a8c\u7684\u5168\u573a\u62b5\u73b0\u5238\uff0c\u6240\u9009\u5238\u7c7b\u578b\u7684\u65b0\u589e\u89c4\u5219\u5c1a\u672a\u9002\u914d\u3002')
         for key, field in self.fields.items():
             enabled = not locked and not blocked and (field.when is None or values.get(field.when[0]) in field.when[1])
             if key in ('commissionType','commissionValue'):
                 enabled = enabled and values.get('hasGuiderCommission') == 1
             if key == 'selfrefundable':
-                enabled = enabled and values.get('timeLimitType') in (1,2,3) and bool(values.get('showInEshop') or values.get('showInRShop'))
+                enabled = enabled and values.get('timeLimitType') in (1, 2, 3) and bool(values.get('showInEshop') or values.get('showInRShop'))
             control = self.controls.get(key)
             if control is not None:
                 control.configure(state='readonly' if enabled and field.kind == 'choice' else 'normal' if enabled else 'disabled')

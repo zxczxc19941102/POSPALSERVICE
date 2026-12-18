@@ -38,7 +38,7 @@ def defaults(draft: CreateDraft) -> dict:
     if draft.kind == 'prepaid':
         values.update(cardAmount='100', sellPrice='90')
     if draft.kind=='coupon':
-        values.update(name='Fixture create',couponType='10',makeStartDate='2030-01-01',makeEndDate='2030-12-31',backAmount='5')
+        values.update(name='Fixture create',couponType='10',makeStartDate='2030-01-01',makeEndDate='2030-12-31',startDate='2030-01-01',endDate='2030-12-31',backAmount='5')
     if draft.kind=='privilege':
         values.update(Name='Fixture create',SellPrice='10',MaxQuantity='100',AvailableDays='30',AssignmentUserIds=['12'],product='501',discountValue='70')
     return values
@@ -361,6 +361,23 @@ class CreateUI(unittest.TestCase):
         self.assertIs(editor.controls['categoryUids'],widget)
         self.assertTrue(editor.window.bind('<Escape>'))
         editor.cancel();self.assertFalse(editor.alive)
+
+    def test_coupon_required_fields_are_highlighted_until_filled(self):
+        editor = self.open('coupon')
+        self.assertEqual(str(editor.save_button['state']), 'disabled')
+        self.assertEqual(editor.validation_labels['couponType'].cget('text'), '\u4f18\u60e0\u5238\u7c7b\u578b\u4e0d\u80fd\u4e3a\u7a7a')
+        self.assertEqual(editor.validation_labels['name'].cget('text'), '\u4f18\u60e0\u5238\u540d\u79f0\u4e0d\u80fd\u4e3a\u7a7a')
+        self.assertEqual(str(editor.field_labels['name'].cget('foreground')), '#F56C6C')
+        self.assertEqual(str(editor.controls['name'].cget('style')), 'Invalid.TEntry')
+        self.assertEqual(str(editor.controls['couponType'].cget('style')), 'Invalid.TCombobox')
+        editor.variables['couponType'].set('Cash')
+        editor.variables['name'].set('Summer coupon')
+        self.assertEqual(editor.validation_labels['couponType'].cget('text'), '')
+        self.assertEqual(editor.validation_labels['name'].cget('text'), '')
+        self.assertEqual(str(editor.controls['name'].cget('style')), 'TEntry')
+        self.assertEqual(str(editor.save_button['state']), 'disabled')
+        self.assertFalse(self.client.writes)
+        editor.cancel()
 
     def test_complex_forms_have_explicit_disabled_save_no_webview_fallback(self):
         for kind in ('coupon','privilege'):
