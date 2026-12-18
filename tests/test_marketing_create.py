@@ -21,6 +21,11 @@ ORIGIN = 'https://beta64.pospal.cn'
 HTML = '''<input id="hf_storeId" value="12"><div id="btnAdd" class="btnBlue">新增</div>
 <script>var storeOptions = [{"text":"Fixture store","value":"12"}];var promotionCouponTypeOptions=[{"text":"Cash","value":"10"},{"text":"Discount","value":"20"}];</script>'''
 
+HTML += '<script>' + ''.join(
+    'new pospal.ui.dateTimePicker({container:$("#txt_' + key + '"),'
+    'type:"single",yearRange:"2015:" + (parseInt(new Date().getFullYear()) + 10)});'
+    for key in ('makeStartDate','makeEndDate','startDate','endDate')) + '</script>'
+
 
 def official(kind: str) -> str:
     return HTML.replace('>\u65b0\u589e</div>', '>'+CREATE_LABELS[kind]+'</div>')

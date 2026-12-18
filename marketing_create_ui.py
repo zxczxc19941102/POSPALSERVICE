@@ -9,6 +9,7 @@ from typing import Any, Callable
 from marketing_create import CreateDraft, CreateField, MarketingCreateService
 from marketing_native import NativeError
 from marketing_query import MarketingQuery
+from ui_dates import DateInput
 
 
 class NativeMarketingCreateWindow:
@@ -187,6 +188,17 @@ class NativeMarketingCreateWindow:
             control = ttk.Button(row, textvariable=var, command=lambda key=field.key: self.select_options(key))
         elif field.kind == 'multiline':
             control = tk.Text(row, height=4, wrap='word')
+            control.insert('1.0', str(field.default or ''))
+            def modified(_event: Any) -> None:
+                if control.edit_modified():
+                    control.edit_modified(False)
+                    self.sync_states()
+            control.edit_modified(False)
+            control.bind('<<Modified>>', modified)
+        elif field.kind == 'date':
+            var.set(str(field.default))
+            control = DateInput(row, var, field.date_min, field.date_max,
+                                self.child_windows.add, self.child_windows.discard)
         else:
             var.set(str(field.default))
             control = ttk.Entry(row, textvariable=var)
@@ -221,17 +233,8 @@ class NativeMarketingCreateWindow:
         blocked = not self.draft or bool(self.draft.write_block)
         unsupported_coupon = self.kind == 'coupon' and values.get('couponType') not in ('', '10')
         locked = self.busy or self.service.state not in ('idle', 'rejected')
-        missing: dict[str, str] = {}
+        missing = self.service.field_errors(self.draft, values) if self.draft else {}
         for key, field in self.fields.items():
-            active = field.when is None or values.get(field.when[0]) in field.when[1]
-            value = values.get(key)
-            if active and field.required and (value is None or not str(value).strip()):
-                missing[key] = field.label + '\u4e0d\u80fd\u4e3a\u7a7a'
-            if active and field.kind in ('money', 'int') and str(value or '').strip():
-                try:
-                    positive(value, field.label, integer=field.kind == 'int', zero=field.kind == 'money')
-                except NativeError as exc:
-                    missing[key] = str(exc)
             warning = self.validation_labels.get(key)
             label = self.field_labels.get(key)
             if warning is not None:
@@ -239,18 +242,22 @@ class NativeMarketingCreateWindow:
             if label is not None:
                 label.configure(foreground='#F56C6C' if key in missing else '')
             control = self.controls.get(key)
+            if isinstance(control, DateInput):
+                control.set_invalid(key in missing)
             if control is not None and key in missing and isinstance(control, (ttk.Entry, ttk.Combobox)):
                 control.configure(style='Invalid.TCombobox' if field.kind == 'choice' else 'Invalid.TEntry')
             elif control is not None and isinstance(control, (ttk.Entry, ttk.Combobox)):
                 control.configure(style='TCombobox' if field.kind == 'choice' else 'TEntry')
-        ready = not missing and not locked and not blocked and not unsupported_coupon and len(self.fields) == len(self.draft.fields)
+        ready = not missing and not locked and not blocked and not unsupported_coupon and self.draft is not None and len(self.fields) == len(self.draft.fields)
         self.save_button.configure(state='normal' if ready else 'disabled')
         if missing and not self.busy:
             self.status.set('\u8bf7\u5148\u5b8c\u5584\u6807\u7ea2\u5b57\u6bb5\u540e\u518d\u4fdd\u5b58')
         elif unsupported_coupon and not self.busy:
             self.status.set('\u5f53\u524d\u4ec5\u652f\u6301\u5df2\u6838\u9a8c\u7684\u5168\u573a\u62b5\u73b0\u5238\uff0c\u6240\u9009\u5238\u7c7b\u578b\u7684\u65b0\u589e\u89c4\u5219\u5c1a\u672a\u9002\u914d\u3002')
+        elif not locked and not blocked and not self.busy:
+            self.status.set('表单已读取；只有点击保存并新增才会写入后台。')
         for key, field in self.fields.items():
-            enabled = not locked and not blocked and (field.when is None or values.get(field.when[0]) in field.when[1])
+            enabled = not locked and not blocked and self.service.field_visible(field, self.fields, values)
             if key in ('commissionType','commissionValue'):
                 enabled = enabled and values.get('hasGuiderCommission') == 1
             if key == 'selfrefundable':
@@ -353,7 +360,21 @@ class NativeMarketingCreateWindow:
         ttk.Button(buttons, text='取消', command=close).pack(side='right')
         ttk.Button(buttons, text='确定', command=accept).pack(side='right', padx=8)
         filter_var.trace_add('write', filter_options)
+        tree.bind('<Double-1>', lambda event: self.picker_double_click(
+            tree, event, accept, multiple=field.kind in ('stores', 'categories')))
         filter_options()
+
+    @staticmethod
+    def picker_double_click(tree: Any, event: Any, confirm: Callable, *, multiple: bool) -> str:
+        """Accept single choices immediately; keep multi-choice pickers open."""
+        row = tree.identify_row(event.y)
+        if row and tree.identify_region(event.x, event.y) in ('tree', 'cell'):
+            if multiple:
+                tree.selection_add(row)
+            else:
+                tree.selection_set(row)
+                confirm()
+        return 'break'
 
     def save(self) -> None:
         if not self.active() or self.busy or not self.draft:

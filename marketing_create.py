@@ -6,13 +6,13 @@ contract, not an existing-record identity. Unsupported rule editors fail closed.
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 import json
 import re
 import threading
 from typing import Any, Callable
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit
 
 from marketing import PAGES, MarketingPageUnavailable
 from marketing_actions import _visible
@@ -60,6 +60,8 @@ class CreateField:
     required: bool = False
     section: str = '基本设置'
     when: tuple[str, tuple] | None = None
+    date_min: str = ''
+    date_max: str = ''
 
 
 @dataclass
@@ -210,8 +212,27 @@ class MarketingCreateService:
             block = '总店新增和下发门店规则尚未完整核验，禁止提交。'
         options = tuple(context.coupon_types)
         if self.kind == 'coupon':
-            fields = [CreateField(f.key, f.label, f.kind, f.default, options if f.key == 'couponType' else f.choices,
-                                  f.required, f.section, f.when) for f in fields]
+            fields = [replace(f, choices=options) if f.key == 'couponType' else f for f in fields]
+            from marketing_dates import coupon_date_bounds
+            bounds = coupon_date_bounds(html)
+            if len(bounds) != 4:
+                # Read only the official same-origin calendar initialization, never evaluate it.
+                for node in Fragment(html).root.walk('script'):
+                    src = urljoin(self.origin + '/', node.attrs.get('src', ''))
+                    parsed = urlsplit(src)
+                    if (parsed.scheme != 'https' or parsed.netloc != urlsplit(self.origin).netloc
+                            or parsed.path.lower() != '/scripts/website.promotion.coupon.js'):
+                        continue
+                    self.check()
+                    response = self.client._request('GET', src, allow_redirects=False)
+                    self.check()
+                    if response.status_code == 200 and len(response.content) <= 4_000_000:
+                        bounds.update(coupon_date_bounds(response.content.decode('utf-8-sig')))
+                    break
+            if len(bounds) != 4:
+                block = block or '后台日期选择范围未能核验，请重新读取；禁止提交未核验日期。'
+            fields = [replace(f, date_min=bounds[f.key][0], date_max=bounds[f.key][1])
+                      if f.key in bounds else f for f in fields]
         fragment = Fragment(html)
         areas = [n for n in fragment.root.walk('div') if n.attrs.get('id') in ('editArea','mainDiv')]
         if block:
@@ -283,6 +304,56 @@ class MarketingCreateService:
             self.check()
         return result
 
+    @staticmethod
+    def field_visible(field: CreateField, fields: dict[str, CreateField], values: dict) -> bool:
+        """Resolve dependent controls transitively; hidden parent settings stay inactive."""
+        seen: set[str] = set()
+        while field.when:
+            parent, options = field.when
+            if parent in seen or values.get(parent) not in options:
+                return False
+            seen.add(parent)
+            if parent not in fields:
+                return False
+            field = fields[parent]
+        return True
+
+    @classmethod
+    def field_errors(cls, draft: CreateDraft, values: dict) -> dict[str, str]:
+        """Pure, IO-free validation shared by change callbacks and final submission."""
+        errors: dict[str, str] = {}
+        fields = {f.key: f for f in draft.fields}
+        for f in draft.fields:
+            if not cls.field_visible(f, fields, values):
+                continue
+            val = values.get(f.key, f.default)
+            empty = val is None or isinstance(val, str) and not val.strip() or isinstance(val, list) and not val
+            if empty:
+                if f.required:
+                    errors[f.key] = f.label + '不能为空'
+                continue
+            try:
+                if f.kind == 'choice' and not any(type(val) is type(option) and val == option for _, option in f.choices):
+                    raise NativeError('请选择有效的' + f.label)
+                elif f.kind in ('money', 'int'):
+                    positive(val, f.label, integer=f.kind == 'int', zero=f.kind == 'money')
+                elif f.kind == 'date':
+                    from marketing_dates import validate_date
+                    validate_date(str(val), f.label, f.date_min, f.date_max)
+                elif f.kind in ('stores', 'categories') and not isinstance(val, list):
+                    raise NativeError(f.label + '格式不正确')
+            except NativeError as exc:
+                errors[f.key] = str(exc)
+        for start, end in (('startDate','endDate'), ('beginDateTime','endDateTime'),
+                           ('makeStartDate','makeEndDate'), ('AvailableBeginTime','AvailableEndTime')):
+            if not all(key in fields and cls.field_visible(fields[key], fields, values)
+                       and key not in errors and values.get(key) for key in (start, end)):
+                continue
+            if values[start] > values[end]:
+                message = fields[start].label + '不能晚于' + fields[end].label
+                errors[start] = errors[end] = message
+        return errors
+
     def payload(self, draft: CreateDraft, values: dict) -> tuple[str, dict, str]:
         """Build only documented create branches, rejecting unadapted structures."""
         if draft is not self.draft or draft.kind != self.kind or draft.write_block:
@@ -291,23 +362,16 @@ class MarketingCreateService:
         if set(values) - allowed:
             raise NativeError('存在未核验字段，禁止提交')
         v = {f.key: deepcopy(values.get(f.key, f.default)) for f in draft.fields}
+        errors = self.field_errors(draft, v)
+        if errors:
+            raise NativeError(next(iter(errors.values())))
+        fields = {f.key: f for f in draft.fields}
         for f in draft.fields:
-            if f.when and v.get(f.when[0]) not in f.when[1]:
-                continue
             val = v[f.key]
-            if f.kind == 'choice' and not any(type(val) is type(option) and val == option for _, option in f.choices):
-                raise NativeError('请选择有效的' + f.label)
-            if f.required and (val is None or str(val).strip() == ''):
-                raise NativeError(f.label + '不能为空')
+            if not self.field_visible(f, fields, v):
+                continue
             if f.kind in ('money','int') and str(val).strip():
                 v[f.key] = positive(val, f.label, integer=f.kind == 'int', zero=f.kind == 'money')
-            if f.kind == 'date' and str(val).strip():
-                try:
-                    datetime.strptime(str(val), '%Y-%m-%d')
-                    if len(str(val)) != 10:
-                        raise ValueError
-                except ValueError:
-                    raise NativeError(f.label + '请填写有效日期 YYYY-MM-DD') from None
         assigned = v.get('assignUserIds', [])
         if not isinstance(assigned, list) or not set(map(str, assigned)) <= {str(x[1]) for x in draft.stores}:
             raise NativeError('使用门店不属于当前账号')

@@ -117,6 +117,8 @@ def editor_fields(kind: str, record: dict, html: str) -> tuple[list[EditField], 
             EditField('ActiveAtBuyTime', '购买时激活', 'choice', YES_NO)]
         # A record response is not an edit DTO: rewriting it can lose cron, gift or discount settings.
         blocked = '' if record.get('PromotionTypeName') in ('PrivilegeCardDiscount', 'PrivilegeCardCashBack') else '后台权益类型尚未核验，暂不允许保存'
+        if record.get('PromotionTypeName') == 'PrivilegeCardDiscount' and not record.get('PrivilegeDiscount'):
+            blocked = '后台未完整返回折扣规则，暂不允许保存'
         fields += [EditField('AvailableAfterDays', '激活后生效天数', 'int', readonly=True),
             EditField('AvailableBeginTime', '有效开始日期', 'date', readonly=True),
             EditField('AvailableEndTime', '有效结束日期', 'date', readonly=True),
