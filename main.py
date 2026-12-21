@@ -1203,6 +1203,21 @@ class PospalClient:
             # Never expose an SSO URL, cookie or arbitrary configuration error.
             raise PospalError("小程序配置读取失败，请检查登录状态、权限或网络") from None
 
+    def refresh_miniapp_releases(self) -> list[dict[str, str]]:
+        """Refresh release status using the authenticated read-only API."""
+        self._raise_if_cancelled()
+        reader = getattr(self, "_miniapp_reader", None)
+        if reader is None:
+            raise PospalError("\u8bf7\u5148\u8bfb\u53d6\u5c0f\u7a0b\u5e8f\u914d\u7f6e")
+        try:
+            return reader.refresh_releases()
+        except OperationCancelled:
+            raise
+        except MiniAppReadError as exc:
+            raise PospalError(str(exc)) from None
+        except Exception:
+            raise PospalError("\u53d1\u5e03\u914d\u7f6e\u5237\u65b0\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u767b\u5f55\u72b6\u6001\u3001\u6743\u9650\u6216\u7f51\u7edc") from None
+
     def abort(self) -> None:
         """Signal cancellation and close active sessions."""
         self._cancel_event.set()
@@ -2208,7 +2223,12 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
     def _update_current_module(self, _event: tk.Event | None = None) -> None:
         selected = self.catalog_pane.select()
         if selected:
-            self.current_module_var.set("当前模块：" + self.catalog_pane.tab(selected, "text"))
+            self.current_module_var.set("\u5f53\u524d\u6a21\u5757\uff1a" + self.catalog_pane.tab(selected, "text"))
+        if hasattr(self, "miniapp_panel"):
+            if selected == str(self.miniapp_panel):
+                self._activate_miniapp_panel()
+            else:
+                self._stop_miniapp_polling()
 
     def _build_product_panel(self) -> None:
         """??????"""
@@ -3000,6 +3020,8 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self._promotion_token = None
         self._miniapp_token = None
         self._miniapp_busy = False
+        if hasattr(self, "_stop_miniapp_polling"):
+            self._stop_miniapp_polling()
         permission_editor = getattr(self, "_permission_editor", None)
         write_pending = self._profile_token is not None or bool(permission_editor and permission_editor.saving)
         self._stop_backend_work()
@@ -3078,6 +3100,7 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self.stop_all_btn.config(text="\u505c\u6b62\u5168\u90e8", state="normal")
         self.info = {}
         self._set_locked(True)
+        self._clear_miniapp_data()
         # 丢弃旧账号在途请求的回调，防止结果覆盖新账号界面。
         if self._trial_token is not None or self._refresh_token is not None:
             self._busy = False

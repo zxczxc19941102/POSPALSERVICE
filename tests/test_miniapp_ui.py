@@ -204,7 +204,73 @@ class MiniAppHiddenTkTests(unittest.TestCase):
         place.assert_called_once()
         submit.assert_not_called()
         labels = [w.cget("text") for w in self.frame._miniapp_windows[-1].winfo_children()[0].winfo_children() if isinstance(w, ttk.Label)]
-        self.assertTrue(any("未调用" in label for label in labels))
+        self.assertTrue(any("\u4ec5\u8bfb\u53d6" in label for label in labels))
+
+    def test_release_poll_starts_immediately_and_reschedules_on_five_second_cadence(self):
+        self.frame._miniapp_snapshot = snapshot()
+        scheduled = []
+        with patch.object(self.frame, "after", side_effect=lambda delay, callback: scheduled.append((delay, callback)) or str(len(scheduled))), \
+                patch.object(self.app.async_runner, "submit") as submit:
+            self.frame._activate_miniapp_panel()
+            self.assertEqual(scheduled[0][0], 0)
+            scheduled.pop(0)[1]()
+            submit.assert_called_once()
+            _work, success, _failure = submit.call_args.args
+            success(snapshot().releases)
+        self.assertEqual(len(scheduled), 1)
+        self.assertGreaterEqual(scheduled[0][0], 4900)
+        self.assertLessEqual(scheduled[0][0], 5000)
+        self.assertIn("\u0035\u79d2\u81ea\u52a8\u5237\u65b0", self.frame.miniapp_status_var.get())
+
+    def test_switching_away_and_global_stop_cancel_release_poll(self):
+        self.frame._miniapp_snapshot = snapshot()
+        scheduled = []
+        cancelled = []
+        with patch.object(self.frame, "after", side_effect=lambda delay, callback: scheduled.append((delay, callback)) or "poll-1"), \
+                patch.object(self.frame, "after_cancel", side_effect=cancelled.append):
+            self.frame._activate_miniapp_panel()
+            self.frame.catalog_pane.select(self.frame.product_panel)
+            self.frame._update_current_module()
+            self.assertIsNone(self.frame._miniapp_poll_token)
+            self.assertEqual(cancelled, ["poll-1"])
+            self.frame.catalog_pane.select(self.frame.miniapp_panel)
+            self.frame._activate_miniapp_panel()
+            self.frame._stop_all_operations()
+            self.assertIsNone(self.frame._miniapp_poll_token)
+            self.assertEqual(cancelled[-1], "poll-1")
+
+    def test_account_switch_and_logout_discard_poll_callbacks(self):
+        self.frame._miniapp_snapshot = snapshot()
+        scheduled = []
+        with patch.object(self.frame, "after", side_effect=lambda delay, callback: scheduled.append((delay, callback)) or "poll-x"), \
+                patch.object(self.frame, "after_cancel"):
+            self.frame._activate_miniapp_panel()
+            self.frame.info = {"username": "another-offline-account"}
+            scheduled[0][1]()
+            self.assertIsNone(self.frame._miniapp_poll_token)
+            self.frame.info = {"username": "offline-only-fixture"}
+            self.frame._miniapp_snapshot = snapshot()
+            self.frame._activate_miniapp_panel()
+            stale = scheduled[-1][1]
+            self.frame._on_logged_out()
+            with patch.object(self.app.async_runner, "submit") as submit:
+                stale()
+                submit.assert_not_called()
+            self.assertIsNone(self.frame._miniapp_snapshot)
+
+    def test_poll_does_not_overlap_a_slow_request(self):
+        self.frame._miniapp_snapshot = snapshot()
+        self.frame._activate_miniapp_panel()
+        token = self.frame._miniapp_poll_token
+        scheduled = []
+        self.frame._miniapp_poll_busy = True
+        with patch.object(self.frame, "after", side_effect=lambda delay, callback: scheduled.append((delay, callback)) or "poll-next"), \
+                patch.object(self.app.async_runner, "submit") as submit:
+            self.frame._poll_miniapp_releases(token)
+        submit.assert_not_called()
+        self.assertEqual(len(scheduled), 1)
+        self.assertEqual(scheduled[0][0], 5000)
+        self.frame._stop_miniapp_polling()
 
     def test_unauthenticated_load_does_not_start_worker(self):
         self.frame._logged_in = False
@@ -259,6 +325,7 @@ class MiniAppHiddenTkTests(unittest.TestCase):
         self.assertTrue(all(i == main_thread for i in ui_ids))
         self.assertEqual(len(self.frame._miniapp_snapshot.payments), 1)
         self.assertFalse(self.app.winfo_ismapped())
+        self.app.async_runner.stop()
 
 
 if __name__ == "__main__":

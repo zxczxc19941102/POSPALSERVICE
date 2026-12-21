@@ -95,6 +95,8 @@ def release_row(source: dict) -> dict[str, str]:
         "published_at": display(published.get("createdDatetime")),
         "app_id": display(source.get("miniAppId")),
         "app_type": display(source.get("appType")),
+        # The detail route is account-scoped; retain only non-sensitive route values.
+        "store_token": display(source.get("storeToken") or source.get("StoreToken") or source.get("store_token")),
     }
 
 
@@ -142,6 +144,8 @@ class MiniAppReader:
         self.request = request
         self.check_cancelled = check_cancelled
         self.contracts: dict[str, FrontendContract] = {}
+        self.release_context: tuple[str, str] | None = None
+        self.store_token: str = ""
 
     def _text(self, url: str, **kwargs: object) -> str:
         response = self.request("GET", url, **kwargs)
@@ -244,6 +248,7 @@ class MiniAppReader:
                                       headers={"Referer": page_url}))
         origin = self._origin(data.get("domain") or page.inputs.get("hf_domain"))
         token = data.get("token")
+        self.store_token = str(data.get("storeToken") or data.get("store_token") or "").strip()
         if not isinstance(token, str) or not token:
             raise MiniAppReadError("小程序装修授权未成功，请重新登录")
         report("正在复用登录状态并检测支付配置编辑入口…")
@@ -263,6 +268,7 @@ class MiniAppReader:
             raise MiniAppReadError("装修登录未完成，请重新登录")
         landing = self._text(origin + "/wkbv2")
         contract = self._contract(origin, landing)
+        self.release_context = (origin, contract.version)
         report("正在获取支付配置和发布配置…")
         configs = self._json(self.request("POST", origin + "/wkb/MiniAppConfigV2/GetConfigs",
                                          headers={"Referer": origin + "/wkbv2", "WKBVERSION": contract.version}))
@@ -273,5 +279,21 @@ class MiniAppReader:
         payments = [PaymentConfig(config_id=display(row.get("id")), app_id=display(row.get("miniAppId")),
                                   app_type=display(row.get("appType")), editable=contract.editable,
                                   app_secret=str(row.get("miniSecret") or "") if contract.editable else "") for row in rows]
-        return MiniAppSnapshot(origin=origin, payments=payments, releases=[release_row(row) for row in rows],
+        return MiniAppSnapshot(origin=origin, payments=payments,
+                               releases=[release_row(row) for row in rows],
                                release_endpoint=contract.release_endpoint, editable=contract.editable)
+
+    def refresh_releases(self) -> list[dict[str, str]]:
+        """Refresh only verified release rows through the observed read-only API."""
+        self.check_cancelled()
+        if self.release_context is None:
+            raise MiniAppReadError("?????????")
+        origin, version = self.release_context
+        data = self._json(self.request(
+            "POST", origin + "/wkb/MiniAppConfigV2/GetConfigs",
+            headers={"Referer": origin + "/wkbv2", "WKBVERSION": version}))
+        rows = data.get("result")
+        if not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows):
+            raise MiniAppReadError("???????????????????")
+        self.check_cancelled()
+        return [release_row(row) for row in rows]

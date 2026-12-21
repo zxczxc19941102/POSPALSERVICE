@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 import tkinter as tk
+import time
 from tkinter import ttk
 
 from miniapp import MiniAppSnapshot, PaymentConfig
@@ -15,6 +16,10 @@ class MiniAppPanelMixin:
         self._miniapp_snapshot: MiniAppSnapshot | None = None
         self._miniapp_token: object | None = None
         self._miniapp_busy = False
+        self._miniapp_poll_after: str | None = None
+        self._miniapp_poll_token: object | None = None
+        self._miniapp_poll_busy = False
+        self._miniapp_poll_account = ""
         self._miniapp_windows: list[tk.Toplevel] = []
         self.miniapp_panel = panel = ttk.Frame(self.catalog_pane, padding=6)
         self.catalog_pane.add(panel, text="小程序装修")
@@ -109,6 +114,87 @@ class MiniAppPanelMixin:
         if hasattr(self, "miniapp_fetch_btn"):
             self.miniapp_fetch_btn.configure(state="normal" if self._logged_in and not self._miniapp_busy else "disabled")
 
+    def _stop_miniapp_polling(self) -> None:
+        """Stop release polling when the tab is hidden or account state changes."""
+        if self._miniapp_poll_after is not None:
+            try:
+                self.after_cancel(self._miniapp_poll_after)
+            except tk.TclError:
+                pass
+            self._miniapp_poll_after = None
+        self._miniapp_poll_token = None
+        self._miniapp_poll_busy = False
+        self._miniapp_poll_account = ""
+
+    def _activate_miniapp_panel(self) -> None:
+        """Refresh immediately on entry, then poll only while this tab is visible."""
+        if not self._logged_in or not self._miniapp_snapshot:
+            return
+        self._stop_miniapp_polling()
+        token = self._miniapp_poll_token = object()
+        self._miniapp_poll_account = self._account_key()
+        self._schedule_miniapp_poll(token, delay_ms=0)
+
+    def _schedule_miniapp_poll(self, token: object, *, delay_ms: int = 5000) -> None:
+        if token is not self._miniapp_poll_token or not self._logged_in:
+            return
+        if self._account_key() != self._miniapp_poll_account:
+            self._stop_miniapp_polling()
+            return
+        self._miniapp_poll_after = self.after(max(0, delay_ms),
+                                               lambda: self._poll_miniapp_releases(token))
+
+    def _poll_miniapp_releases(self, token: object) -> None:
+        self._miniapp_poll_after = None
+        if token is not self._miniapp_poll_token or not self._logged_in or not self._miniapp_snapshot:
+            return
+        if self._account_key() != self._miniapp_poll_account:
+            self._stop_miniapp_polling()
+            return
+        if self._miniapp_poll_busy or self._miniapp_busy:
+            self._schedule_miniapp_poll(token)
+            return
+        client = self.app.get_client()
+        account = self._account_key()
+        self._miniapp_poll_busy = True
+        next_due = time.monotonic() + 5.0
+        def schedule_next() -> None:
+            delay_ms = max(0, int((next_due - time.monotonic()) * 1000))
+            self._schedule_miniapp_poll(token, delay_ms=delay_ms)
+        def current() -> bool:
+            matches = (token is self._miniapp_poll_token and self._logged_in
+                       and account == self._account_key() and self.app.get_client() is client)
+            if not matches and token is self._miniapp_poll_token:
+                self._stop_miniapp_polling()
+            return matches
+        def success(rows: list[dict[str, str]]) -> None:
+            if current():
+                self._miniapp_poll_busy = False
+                self._miniapp_snapshot.releases = rows
+                self._render_miniapp_releases(self._miniapp_snapshot)
+                self.miniapp_status_var.set(f"\u652f\u4ed8\u914d\u7f6e\uff1a{len(self._miniapp_snapshot.payments)} \u6761\uff1b\u53d1\u5e03\u914d\u7f6e\uff1a{len(rows)} \u6761\uff1b5\u79d2\u81ea\u52a8\u5237\u65b0")
+                schedule_next()
+        def failure(_exc: Exception) -> None:
+            if current():
+                self._miniapp_poll_busy = False
+                self.miniapp_status_var.set("\u53d1\u5e03\u914d\u7f6e\u5237\u65b0\u5931\u8d25\uff0c\u4fdd\u7559\u4e0a\u6b21\u7ed3\u679c")
+                schedule_next()
+        self.app.async_runner.submit(client.refresh_miniapp_releases, success, failure)
+
+    def _render_miniapp_releases(self, snapshot: MiniAppSnapshot) -> None:
+        """Replace only release rows and preserve a still-valid selection."""
+        tree = self.miniapp_release_tree
+        selected = tree.selection()
+        if tree.get_children():
+            tree.delete(*tree.get_children())
+        columns = tree["columns"]
+        for index, row in enumerate(snapshot.releases):
+            tree.insert("", "end", iid=str(index), values=tuple(row.get(c, "-") for c in columns))
+        if not snapshot.releases:
+            tree.insert("", "end", iid="empty", values=("?",) * len(columns))
+        if selected and selected[0] != "empty" and tree.exists(selected[0]):
+            tree.selection_set(selected[0])
+
     def _clear_miniapp_data(self) -> None:
         """Forget secrets and close sensitive windows at every account boundary."""
         if not hasattr(self, "miniapp_pay_tree"):
@@ -116,6 +202,7 @@ class MiniAppPanelMixin:
         self._miniapp_snapshot = None
         self._miniapp_token = None
         self._miniapp_busy = False
+        self._stop_miniapp_polling()
         for window in self._miniapp_windows[:]:
             if window.winfo_exists():
                 window.destroy()
@@ -177,13 +264,10 @@ class MiniAppPanelMixin:
             self.miniapp_pay_tree.insert("", "end", iid=str(index), values=(config.config_id, config.app_id, config.app_type, secret))
         if not snapshot.payments:
             self.miniapp_pay_tree.insert("", "end", iid="empty", values=("无", "无", "无", "无"))
-        columns = self.miniapp_release_tree["columns"]
-        for index, row in enumerate(snapshot.releases):
-            self.miniapp_release_tree.insert("", "end", iid=str(index), values=tuple(row[c] for c in columns))
-        if not snapshot.releases:
-            self.miniapp_release_tree.insert("", "end", iid="empty", values=("无",) * len(columns))
-        self.miniapp_status_var.set(f"支付配置：{len(snapshot.payments)} 条；发布配置：{len(snapshot.releases)} 条")
-        self._set_status("小程序配置读取完成（只读）")
+        self._render_miniapp_releases(snapshot)
+        self.miniapp_status_var.set(f"\u652f\u4ed8\u914d\u7f6e\uff1a{len(snapshot.payments)} \u6761\uff1b\u53d1\u5e03\u914d\u7f6e\uff1a{len(snapshot.releases)} \u6761")
+        if self.catalog_pane.select() == str(self.miniapp_panel):
+            self._activate_miniapp_panel()
 
     def _miniapp_payment_menu(self, event: tk.Event) -> None:
         self._miniapp_context_menu(event, self.miniapp_pay_tree, self.miniapp_pay_menu)
@@ -279,10 +363,15 @@ class MiniAppPanelMixin:
         body.pack(fill="both", expand=True)
         body.columnconfigure(1, weight=1)
         fields = [(self.miniapp_release_tree.heading(key)["text"], row[key]) for key in self.miniapp_release_tree["columns"]]
+        detail_url = ""
+        if row.get("app_id", "-") not in ("", "-") and row.get("store_token", "-") not in ("", "-"):
+            detail_url = (snapshot.origin + "/wkbv2#/setting/release/detail/" + row["app_id"]
+                          + "?storeToken=" + row["store_token"])
         fields.extend([
-            ("发布版本接口", "POST " + snapshot.release_endpoint if snapshot.release_endpoint else "未识别"),
-            ("请求参数", "appid：当前行小程序ID" if snapshot.release_endpoint else "-"),
-            ("执行情况", "仅从真实前端识别，未调用；前端还会处理订阅模板，不能直接跳过前置流程。"),
+            ("\u53d1\u5e03\u7248\u672c\u63a5\u53e3", "POST " + snapshot.release_endpoint if snapshot.release_endpoint else "\u672a\u8bc6\u522b"),
+            ("\u8be6\u60c5\u9875\u5730\u5740", detail_url or "\u540e\u53f0\u672a\u8fd4\u56de\u5b8c\u6574\u8be6\u60c5\u8def\u7531\u53c2\u6570"),
+            ("\u8bf7\u6c42\u53c2\u6570", "appid\uff1a\u5f53\u524d\u884c\u5c0f\u7a0b\u5e8fID\uff1bstoreToken\uff1a\u5f53\u524d\u8d26\u53f7\u8303\u56f4" if detail_url else "-"),
+            ("\u6267\u884c\u60c5\u51b5", "\u4ec5\u8bfb\u53d6\u53d1\u5e03\u914d\u7f6e\uff1b\u8fdb\u5165\u5c0f\u7a0b\u5e8f\u88c5\u4fee\u9875\u540e\u6bcf5\u79d2\u540e\u53f0\u5237\u65b0\u72b6\u6001\u3002"),
         ])
         for i, (label, value) in enumerate(fields):
             ttk.Label(body, text=label).grid(row=i, column=0, sticky="nw", pady=6, padx=(0, 12))

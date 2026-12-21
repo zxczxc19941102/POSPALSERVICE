@@ -86,6 +86,14 @@ class MiniAppReaderTests(unittest.TestCase):
         posts = [url for method, url, _kwargs in self.backend.calls if method == "POST"]
         self.assertEqual(posts, ["https://beta82.pospal.cn/EShop/LoadDecorationToken", BASE + "/wkb/MiniAppConfigV2/GetConfigs"])
 
+    def test_refresh_releases_reuses_verified_origin_and_only_reads_configs(self):
+        first = self.load()
+        self.backend.rows[0]["latestAuditStatus"] = {"auditid": 7, "status": 2}
+        rows = self.reader.refresh_releases()
+        self.assertEqual(rows[0]["status"], "\u5ba1\u6838\u4e2d")
+        self.assertEqual(sum(url.endswith("/wkb/MiniAppConfigV2/GetConfigs") for _, url, _ in self.backend.calls), 2)
+        self.assertFalse(any(method != "POST" and "/wkb/" in url for method, url, _ in self.backend.calls[-1:]))
+
     def test_no_edit_renderer_never_extracts_a_secret(self):
         self.backend.editable = False
         snapshot = self.load()
@@ -97,6 +105,10 @@ class MiniAppReaderTests(unittest.TestCase):
         snapshot = self.load()
         self.assertEqual(snapshot.payments, [])
         self.assertEqual(snapshot.releases, [])
+
+    def test_release_row_does_not_treat_user_id_as_detail_route_token(self):
+        row = release_row({"miniAppId": "wx-offline-fixture", "userId": 6172145})
+        self.assertEqual(row["store_token"], "-")
 
     def test_unrecognized_release_action_is_left_blank(self):
         self.backend.publish = False
