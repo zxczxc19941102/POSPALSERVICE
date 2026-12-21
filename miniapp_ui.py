@@ -21,6 +21,9 @@ class MiniAppPanelMixin:
         self._miniapp_poll_busy = False
         self._miniapp_poll_account = ""
         self._miniapp_windows: list[tk.Toplevel] = []
+        self._miniapp_release_tooltip_after: str | None = None
+        self._miniapp_release_tooltip: tk.Toplevel | None = None
+        self._miniapp_release_tooltip_target: tuple[str, str] | None = None
         self.miniapp_panel = panel = ttk.Frame(self.catalog_pane, padding=6)
         self.catalog_pane.add(panel, text="小程序装修")
         panel.columnconfigure(0, weight=1)
@@ -59,7 +62,12 @@ class MiniAppPanelMixin:
             ("published_at", "最近发布时间", 170), ("app_id", "小程序ID", 200),
             ("app_type", "APPTYPE", 80)), height=5)
         self.miniapp_release_menu = tk.Menu(self.miniapp_release_tree, tearoff=False)
-        self.miniapp_release_menu.add_command(label="查看发布明细", command=self._show_miniapp_release)
+        self.miniapp_release_menu.add_command(label="\u914d\u7f6e", command=self._show_miniapp_release)
+        self.miniapp_release_menu.add_command(label="\u63d0\u4ea4\u5ba1\u6838", command=self._show_miniapp_submit_help)
+        self.miniapp_release_menu.add_separator()
+        self.miniapp_release_menu.add_command(label="\u67e5\u770b\u53d1\u5e03\u660e\u7ec6", command=self._show_miniapp_release)
+        self.miniapp_release_tree.bind("<Motion>", self._miniapp_release_motion)
+        self.miniapp_release_tree.bind("<Leave>", self._hide_miniapp_release_tooltip)
         self.miniapp_release_tree.bind("<Button-3>", self._miniapp_release_context_menu)
         self.miniapp_release_tree.bind("<Double-1>", lambda e: self._miniapp_open_row(e, self._show_miniapp_release))
 
@@ -80,14 +88,18 @@ class MiniAppPanelMixin:
         parent.columnconfigure(0, weight=1)
         return tree
 
-    @staticmethod
-    def _miniapp_toggle_selection(event: tk.Event) -> str | None:
+    def _miniapp_toggle_selection(self, event: tk.Event) -> str | None:
         """Toggle a clicked row without interfering with headings or column resizing."""
         tree = event.widget
         if tree.identify_region(event.x, event.y) not in ("cell", "tree"):
             return None
         row = tree.identify_row(event.y)
         if row and row != "empty":
+            if tree is getattr(self, "miniapp_release_tree", None) and tree.identify_column(event.x) == "#1":
+                tree.selection_set(row)
+                tree.focus(row)
+                self._show_miniapp_release()
+                return "break"
             tree.focus_set()
             tree.focus(row)
             if row in tree.selection():
@@ -183,6 +195,7 @@ class MiniAppPanelMixin:
 
     def _render_miniapp_releases(self, snapshot: MiniAppSnapshot) -> None:
         """Replace only release rows and preserve a still-valid selection."""
+        self._hide_miniapp_release_tooltip()
         tree = self.miniapp_release_tree
         selected = tree.selection()
         if tree.get_children():
@@ -202,6 +215,7 @@ class MiniAppPanelMixin:
         self._miniapp_snapshot = None
         self._miniapp_token = None
         self._miniapp_busy = False
+        self._hide_miniapp_release_tooltip()
         self._stop_miniapp_polling()
         for window in self._miniapp_windows[:]:
             if window.winfo_exists():
@@ -274,6 +288,77 @@ class MiniAppPanelMixin:
 
     def _miniapp_release_context_menu(self, event: tk.Event) -> None:
         self._miniapp_context_menu(event, self.miniapp_release_tree, self.miniapp_release_menu)
+
+    def _miniapp_release_motion(self, event: tk.Event) -> None:
+        """Show observed audit metadata only while hovering a failed-status cell."""
+        tree = self.miniapp_release_tree
+        row_id = tree.identify_row(event.y)
+        if (tree.identify_region(event.x, event.y) != "cell"
+                or tree.identify_column(event.x) != "#2" or not row_id or row_id == "empty"
+                or self._miniapp_snapshot is None):
+            self._hide_miniapp_release_tooltip()
+            return
+        try:
+            row = self._miniapp_snapshot.releases[int(row_id)]
+        except (ValueError, IndexError):
+            self._hide_miniapp_release_tooltip()
+            return
+        content = row.get("audit_tooltip", "")
+        if not content:
+            self._hide_miniapp_release_tooltip()
+            return
+        target = (row_id, content)
+        if target == self._miniapp_release_tooltip_target:
+            return
+        self._hide_miniapp_release_tooltip()
+        self._miniapp_release_tooltip_target = target
+        x_root, y_root = event.x_root, event.y_root
+        self._miniapp_release_tooltip_after = tree.after(
+            350, lambda: self._show_miniapp_release_tooltip(target, x_root, y_root))
+
+    def _show_miniapp_release_tooltip(self, target: tuple[str, str], x_root: int, y_root: int) -> None:
+        self._miniapp_release_tooltip_after = None
+        if (target != self._miniapp_release_tooltip_target or not self._logged_in
+                or self._miniapp_snapshot is None):
+            return
+        tooltip = tk.Toplevel(self.winfo_toplevel())
+        tooltip.withdraw()
+        tooltip.overrideredirect(True)
+        tooltip.transient(self.winfo_toplevel())
+        label = tk.Label(
+            tooltip, text=target[1], justify="left", anchor="w", wraplength=460,
+            background="#FFFDF7", foreground="#303133", relief="solid", borderwidth=1,
+            padx=12, pady=10, font=("Microsoft YaHei UI", 9))
+        label.pack(fill="both", expand=True)
+        tooltip.update_idletasks()
+        width = tooltip.winfo_reqwidth()
+        height = tooltip.winfo_reqheight()
+        screen_width = tooltip.winfo_screenwidth()
+        screen_height = tooltip.winfo_screenheight()
+        x = min(max(4, x_root + 14), max(4, screen_width - width - 4))
+        y = min(max(4, y_root + 18), max(4, screen_height - height - 4))
+        tooltip.geometry(f"+{x}+{y}")
+        tooltip.deiconify()
+        self._miniapp_release_tooltip = tooltip
+
+    def _hide_miniapp_release_tooltip(self, _event: tk.Event | None = None) -> None:
+        """Cancel pending hover work and destroy only the tooltip window."""
+        tree = getattr(self, "miniapp_release_tree", None)
+        if self._miniapp_release_tooltip_after and tree is not None:
+            try:
+                tree.after_cancel(self._miniapp_release_tooltip_after)
+            except tk.TclError:
+                pass
+        self._miniapp_release_tooltip_after = None
+        self._miniapp_release_tooltip_target = None
+        tooltip = self._miniapp_release_tooltip
+        self._miniapp_release_tooltip = None
+        if tooltip is not None:
+            try:
+                if tooltip.winfo_exists():
+                    tooltip.destroy()
+            except tk.TclError:
+                pass
 
     @staticmethod
     def _miniapp_context_menu(event: tk.Event, tree: ttk.Treeview, menu: tk.Menu) -> None:
@@ -348,6 +433,7 @@ class MiniAppPanelMixin:
         self._place_child_window(window, 620, 300)
 
     def _show_miniapp_release(self) -> None:
+        """Open an account-scoped native detail window with its own refresh loop."""
         selection = self.miniapp_release_tree.selection()
         snapshot = self._miniapp_snapshot
         if not self._logged_in or not snapshot or not selection or selection[0] == "empty":
@@ -355,25 +441,156 @@ class MiniAppPanelMixin:
         index = int(selection[0])
         if index >= len(snapshot.releases):
             return
-        row = snapshot.releases[index]
+        row = dict(snapshot.releases[index])
+        app_id, store_token = row.get("app_id", ""), row.get("store_token", "")
+        if app_id in ("", "-") or store_token in ("", "-"):
+            self._set_status("\u540e\u53f0\u672a\u8fd4\u56de\u8be6\u60c5\u8def\u7531\u53c2\u6570\uff0c\u672a\u6253\u5f00\u914d\u7f6e\u7a97\u53e3", error=True)
+            return
+        self._open_miniapp_release_window(row, snapshot.origin, app_id, store_token)
+
+    def _open_miniapp_release_window(self, row: dict[str, str], origin: str,
+                                     app_id: str, store_token: str) -> None:
+        """Create an independent native window; all network work stays off Tk."""
+        client = self.app.get_client()
+        account = self._account_key()
+        token = object()
         window = tk.Toplevel(self)
-        window.title("小程序发布配置（只读）")
+        window.title("\u5c0f\u7a0b\u5e8f\u53d1\u5e03\u914d\u7f6e - " + row.get("name", ""))
+        self._miniapp_windows.append(window)
+        state = {"after": None, "busy": False, "closed": False, "sequence": 0}
+
+        body = ttk.Frame(window, padding=14)
+        body.pack(fill="both", expand=True)
+        body.columnconfigure(1, weight=1)
+        ttk.Label(body, text="\u53d1\u5e03\u914d\u7f6e\u8be6\u60c5", font=("Microsoft YaHei UI", 12, "bold")).grid(
+            row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        labels = (("\u5c0f\u7a0b\u5e8f\u540d\u79f0", "name", row.get("name", "-")), ("\u5c0f\u7a0b\u5e8fID", "app_id", app_id),
+                  ("\u5f53\u524d\u72b6\u6001", "status", row.get("status", "-")),
+                  ("\u63d0\u5ba1\u7248\u672c", "submit_version", row.get("submit_version", "-")),
+                  ("\u7ebf\u4e0a\u7248\u672c", "online_version", row.get("online_version", "-")),
+                  ("\u6700\u8fd1\u53d1\u5e03\u65f6\u95f4", "published_at", row.get("published_at", "-")))
+        values: dict[str, ttk.Label] = {}
+        for index, (label, key, value) in enumerate(labels, 1):
+            ttk.Label(body, text=label + "\uff1a").grid(row=index, column=0, sticky="w", pady=4)
+            value_label = ttk.Label(body, text=value, wraplength=430)
+            value_label.grid(row=index, column=1, sticky="w", pady=4)
+            values[key] = value_label
+
+        detail_frame = ttk.LabelFrame(body, text="\u914d\u7f6e\u8be6\u60c5", padding=8)
+        detail_frame.grid(row=7, column=0, columnspan=2, sticky="nsew", pady=(8, 4))
+        detail_frame.columnconfigure(1, weight=1)
+        detail_values: dict[str, ttk.Label] = {}
+        for index, (key, title) in enumerate((("authorization", "\u8d26\u53f7\u6388\u6743"),
+                                               ("privacy", "\u9690\u79c1\u4fdd\u62a4"),
+                                               ("interfaces", "\u5df2\u6388\u6743\u63a5\u53e3"))):
+            ttk.Label(detail_frame, text=title + "\uff1a").grid(row=index, column=0, sticky="nw", padx=(0, 8), pady=3)
+            label = ttk.Label(detail_frame, text="\u6b63\u5728\u8bfb\u53d6\u2026", wraplength=455, justify="left")
+            label.grid(row=index, column=1, sticky="w", pady=3)
+            detail_values[key] = label
+        status_line = tk.StringVar(value="\u6b63\u5728\u8bfb\u53d6\u53d1\u5e03\u914d\u7f6e\u2026")
+        ttk.Label(body, textvariable=status_line, foreground="#666666").grid(
+            row=8, column=0, columnspan=2, sticky="w", pady=(6, 8))
+        buttons = ttk.Frame(body)
+        buttons.grid(row=9, column=0, columnspan=2, sticky="e")
+        ttk.Button(buttons, text="\u63d0\u4ea4\u5ba1\u6838", command=lambda: self._show_miniapp_submit_help(window)).pack(
+            side="left", padx=(0, 8))
+        ttk.Button(buttons, text="\u5237\u65b0", command=lambda: refresh(0)).pack(side="left", padx=(0, 8))
+        ttk.Button(buttons, text="\u5173\u95ed", command=lambda: close()).pack(side="left")
+
+        def current() -> bool:
+            return (not state["closed"] and window.winfo_exists()
+                    and token is not None and account == self._account_key()
+                    and self._logged_in and self.app.get_client() is client)
+
+        def close() -> None:
+            if state["closed"]:
+                return
+            state["closed"] = True
+            if state["after"] is not None:
+                try:
+                    window.after_cancel(state["after"])
+                except tk.TclError:
+                    pass
+                state["after"] = None
+            if window in self._miniapp_windows:
+                self._miniapp_windows.remove(window)
+            if window.winfo_exists():
+                window.destroy()
+
+        def schedule() -> None:
+            if current() and state["after"] is None:
+                state["after"] = window.after(5000, lambda: refresh(0))
+
+        def work() -> tuple[list[dict[str, str]], dict[str, str]]:
+            return client.refresh_miniapp_releases(), client.get_miniapp_release_detail(app_id, store_token)
+
+        def refresh(_delay: int = 0) -> None:
+            if not current() or state["busy"]:
+                return
+            if state["after"] is not None:
+                try:
+                    window.after_cancel(state["after"])
+                except tk.TclError:
+                    pass
+                state["after"] = None
+            state["busy"] = True
+            state["sequence"] += 1
+            request_id = state["sequence"]
+            status_line.set("\u6b63\u5728\u8bfb\u53d6\u540e\u53f0\u53d1\u5e03\u72b6\u6001\u2026")
+
+            def success(result: tuple[list[dict[str, str]], dict[str, str]]) -> None:
+                if not current() or request_id != state["sequence"]:
+                    return
+                state["busy"] = False
+                rows, detail = result
+                latest = next((item for item in rows if item.get("app_id") == app_id), None)
+                if latest is None:
+                    status_line.set("\u540e\u53f0\u672a\u8fd4\u56de\u5f53\u524d\u5c0f\u7a0b\u5e8f\uff0c\u4fdd\u7559\u7a97\u53e3\u5e76\u7ee7\u7eed\u68c0\u67e5")
+                else:
+                    row.update(latest)
+                    for key, label in values.items():
+                        label.configure(text=latest.get(key, "-"))
+                    status_line.set("\u5df2\u540c\u6b65\u540e\u53f0\u72b6\u6001\uff1b\u7a97\u53e3\u6253\u5f00\u671f\u95f4\u6bcf5\u79d2\u5237\u65b0")
+                for key, label in detail_values.items():
+                    label.configure(text=detail.get(key, "-"))
+                schedule()
+
+            def failure(_exc: Exception) -> None:
+                if not current() or request_id != state["sequence"]:
+                    return
+                state["busy"] = False
+                status_line.set("\u5237\u65b0\u5931\u8d25\uff0c\u4fdd\u7559\u4e0a\u6b21\u7ed3\u679c\uff1b5\u79d2\u540e\u91cd\u8bd5")
+                schedule()
+
+            self.app.async_runner.submit(work, success, failure)
+
+        window.protocol("WM_DELETE_WINDOW", close)
+        window.bind("<Escape>", lambda _event: close())
+        self._place_child_window(window, 700, 510)
+        refresh(0)
+
+    def _show_miniapp_submit_help(self, parent: tk.Misc | None = None) -> None:
+        """Match the official list action: show guidance; it does not submit data."""
+        window = tk.Toplevel(parent or self)
+        window.title("\u63d0\u4ea4\u5ba1\u6838")
         self._miniapp_windows.append(window)
         body = ttk.Frame(window, padding=16)
         body.pack(fill="both", expand=True)
-        body.columnconfigure(1, weight=1)
-        fields = [(self.miniapp_release_tree.heading(key)["text"], row[key]) for key in self.miniapp_release_tree["columns"]]
-        detail_url = ""
-        if row.get("app_id", "-") not in ("", "-") and row.get("store_token", "-") not in ("", "-"):
-            detail_url = (snapshot.origin + "/wkbv2#/setting/release/detail/" + row["app_id"]
-                          + "?storeToken=" + row["store_token"])
-        fields.extend([
-            ("\u53d1\u5e03\u7248\u672c\u63a5\u53e3", "POST " + snapshot.release_endpoint if snapshot.release_endpoint else "\u672a\u8bc6\u522b"),
-            ("\u8be6\u60c5\u9875\u5730\u5740", detail_url or "\u540e\u53f0\u672a\u8fd4\u56de\u5b8c\u6574\u8be6\u60c5\u8def\u7531\u53c2\u6570"),
-            ("\u8bf7\u6c42\u53c2\u6570", "appid\uff1a\u5f53\u524d\u884c\u5c0f\u7a0b\u5e8fID\uff1bstoreToken\uff1a\u5f53\u524d\u8d26\u53f7\u8303\u56f4" if detail_url else "-"),
-            ("\u6267\u884c\u60c5\u51b5", "\u4ec5\u8bfb\u53d6\u53d1\u5e03\u914d\u7f6e\uff1b\u8fdb\u5165\u5c0f\u7a0b\u5e8f\u88c5\u4fee\u9875\u540e\u6bcf5\u79d2\u540e\u53f0\u5237\u65b0\u72b6\u6001\u3002"),
-        ])
-        for i, (label, value) in enumerate(fields):
-            ttk.Label(body, text=label).grid(row=i, column=0, sticky="nw", pady=6, padx=(0, 12))
-            ttk.Label(body, text=value, wraplength=470).grid(row=i, column=1, sticky="nw", pady=6)
-        self._place_child_window(window, 680, 530)
+        ttk.Label(body, text="\u63d0\u4ea4\u5ba1\u6838\u8bf4\u660e", font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", pady=(0, 10))
+        ttk.Label(body, text=(
+            "\u4e3a\u4e86\u66f4\u5feb\u901f\u901a\u8fc7\u5ba1\u6838\uff0c\u8bf7\u63d0\u4f9b\u94f6\u8c79\u8d26\u53f7\u7b49\u76f8\u5173\u4fe1\u606f\uff0c\n"
+            "\u5fae\u4fe1\u626b\u7801\u8054\u7cfb\u94f6\u8c79\u552e\u540e\u534f\u52a9\u5904\u7406\uff0c\u8c22\u8c22\uff01\n\n"
+            "\u540e\u53f0\u5f53\u524d\u201c\u63d0\u4ea4\u5ba1\u6838\u201d\u5165\u53e3\u53ea\u663e\u793a\u6b64\u8bf4\u660e\uff0c\u4e0d\u4f1a\u63d0\u4ea4\u5ba1\u6838\u8bf7\u6c42\u3002"),
+            justify="left", wraplength=440).pack(fill="x", anchor="w")
+        ttk.Button(body, text="\u77e5\u9053\u4e86", command=lambda: close_help()).pack(anchor="e", pady=(14, 0))
+
+        def close_help(_event: tk.Event | None = None) -> str:
+            if window in self._miniapp_windows:
+                self._miniapp_windows.remove(window)
+            if window.winfo_exists():
+                window.destroy()
+            return "break"
+
+        window.protocol("WM_DELETE_WINDOW", lambda: close_help())
+        window.bind("<Escape>", close_help)
+        self._place_child_window(window, 500, 220)

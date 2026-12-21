@@ -1218,6 +1218,21 @@ class PospalClient:
         except Exception:
             raise PospalError("\u53d1\u5e03\u914d\u7f6e\u5237\u65b0\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u767b\u5f55\u72b6\u6001\u3001\u6743\u9650\u6216\u7f51\u7edc") from None
 
+    def get_miniapp_release_detail(self, app_id: str, store_token: str) -> dict[str, str]:
+        """Read account-scoped release details using the verified list route."""
+        self._raise_if_cancelled()
+        reader = getattr(self, "_miniapp_reader", None)
+        if reader is None:
+            raise PospalError("\u8bf7\u5148\u8bfb\u53d6\u5c0f\u7a0b\u5e8f\u914d\u7f6e")
+        try:
+            return reader.release_detail(app_id, store_token)
+        except OperationCancelled:
+            raise
+        except MiniAppReadError as exc:
+            raise PospalError(str(exc)) from None
+        except Exception:
+            raise PospalError("\u53d1\u5e03\u914d\u7f6e\u660e\u7ec6\u8bfb\u53d6\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u767b\u5f55\u72b6\u6001\u3001\u6743\u9650\u6216\u7f51\u7edc") from None
+
     def abort(self) -> None:
         """Signal cancellation and close active sessions."""
         self._cancel_event.set()

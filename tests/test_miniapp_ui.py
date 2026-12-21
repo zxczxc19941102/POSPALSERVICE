@@ -18,7 +18,7 @@ def snapshot(empty=False):
     return MiniAppSnapshot(
         origin="https://offline-82.pospal.cn",
         payments=[] if empty else [PaymentConfig("42", "wx-offline-test", "1", True, SECRET)],
-        releases=[] if empty else [release_row({"miniAppId": "wx-offline-test", "appType": 1})],
+        releases=[] if empty else [release_row({"miniAppId": "wx-offline-test", "userId": "store-offline", "appType": 1})],
         release_endpoint="/wkb/Publish/ReleaseMiniApp", editable=True)
 
 
@@ -149,9 +149,9 @@ class MiniAppHiddenTkTests(unittest.TestCase):
         for tree in (self.frame.miniapp_pay_tree, self.frame.miniapp_release_tree):
             with self.subTest(tree=tree):
                 tree.insert("", "end", iid="1", values=("offline",))
-                event = SimpleNamespace(widget=tree, x=10, y=30)
+                event = SimpleNamespace(widget=tree, x=160, y=30)
                 self.assertTrue(tree.bind("<Button-1>"))
-                with patch.object(tree, "identify_region", return_value="cell"), patch.object(tree, "identify_row", return_value="0"):
+                with patch.object(tree, "identify_region", return_value="cell"), patch.object(tree, "identify_row", return_value="0"), patch.object(tree, "identify_column", return_value="#2" ):
                     self.assertEqual(self.frame._miniapp_toggle_selection(event), "break")
                     self.assertEqual(tree.selection(), ("0",))
                     self.frame._miniapp_toggle_selection(event)
@@ -172,7 +172,7 @@ class MiniAppHiddenTkTests(unittest.TestCase):
         for tree, menu in ((self.frame.miniapp_pay_tree, self.frame.miniapp_pay_menu),
                            (self.frame.miniapp_release_tree, self.frame.miniapp_release_menu)):
             event = SimpleNamespace(widget=tree, x=10, y=30, x_root=10, y_root=30)
-            with patch.object(tree, "identify_region", return_value="cell"), patch.object(tree, "identify_row", return_value="0"):
+            with patch.object(tree, "identify_region", return_value="cell"), patch.object(tree, "identify_row", return_value="0"), patch.object(tree, "identify_column", return_value="#2"):
                 tree.selection_set("0")
                 self.frame._miniapp_toggle_selection(event)
                 self.assertFalse(tree.selection())
@@ -188,23 +188,97 @@ class MiniAppHiddenTkTests(unittest.TestCase):
     def test_placeholder_does_not_open_configuration_details(self):
         self.frame._render_miniapp(snapshot(True))
         for tree in (self.frame.miniapp_pay_tree, self.frame.miniapp_release_tree):
-            event = SimpleNamespace(widget=tree, x=10, y=30)
+            event = SimpleNamespace(widget=tree, x=160, y=30)
             with patch.object(tree, "identify_region", return_value="cell"), patch.object(tree, "identify_row", return_value="empty"):
                 self.frame._miniapp_toggle_selection(event)
                 self.frame._miniapp_open_row(event, lambda: self.fail("placeholder opened detail"))
             self.assertFalse(tree.selection())
 
-    def test_release_dialog_is_readonly_and_never_calls_publish(self):
+    def test_audit_failure_hover_shows_backend_fields_and_hides_on_leave(self):
+        failed = {"miniAppId": "wx-offline-test", "userId": "store-offline", "appType": 1,
+                  "latestAuditStatus": {"auditid": 13, "status": 1,
+                                         "reason": "\u7c7b\u76ee\u4fe1\u606f\u4e0d\u7b26\u5408\u89c4\u5219<br>(1)\u8bf7\u68c0\u67e5\u5206\u7c7b"},
+                  "lastSubmitRecord": {"createdDatetime": "2026-12-21 13:52:27",
+                                        "miniAppTemplateVersion": "1.0.874.9"}}
+        data = MiniAppSnapshot(origin="https://offline-82.pospal.cn", payments=[],
+                               releases=[release_row(failed)], release_endpoint="", editable=False)
+        self.frame._miniapp_snapshot = data
+        self.frame._render_miniapp(data)
+        tree = self.frame.miniapp_release_tree
+        callbacks = []
+        event = SimpleNamespace(x=220, y=30, x_root=260, y_root=140)
+        with patch.object(tree, "identify_region", return_value="cell"), \
+                patch.object(tree, "identify_column", return_value="#2"), \
+                patch.object(tree, "identify_row", return_value="0"), \
+                patch.object(tree, "after", side_effect=lambda delay, cb: callbacks.append(cb) or "tip-1"):
+            self.frame._miniapp_release_motion(event)
+        self.assertEqual(len(callbacks), 1)
+        callbacks[0]()
+        tooltip = self.frame._miniapp_release_tooltip
+        self.assertIsNotNone(tooltip)
+        labels = [widget for widget in tooltip.winfo_children() if isinstance(widget, tk.Label)]
+        self.assertIn("\u5ba1\u6838ID\uff1a13", labels[0].cget("text"))
+        self.assertIn("<br>(1)\u8bf7\u68c0\u67e5\u5206\u7c7b", labels[0].cget("text"))
+        self.frame._hide_miniapp_release_tooltip()
+        self.assertIsNone(self.frame._miniapp_release_tooltip)
+
+    def test_config_opens_native_independent_window_and_starts_async_refresh(self):
         self.frame._miniapp_snapshot = data = snapshot()
         self.frame._render_miniapp(data)
         self.frame.miniapp_release_tree.selection_set("0")
-        with patch.object(self.frame, "_place_child_window", side_effect=lambda w, *_: w.withdraw()) as place:
+        with patch.object(self.frame, "_place_child_window", side_effect=lambda w, *_: w.withdraw()):
             with patch.object(self.app.async_runner, "submit") as submit:
                 self.frame._show_miniapp_release()
-        place.assert_called_once()
-        submit.assert_not_called()
-        labels = [w.cget("text") for w in self.frame._miniapp_windows[-1].winfo_children()[0].winfo_children() if isinstance(w, ttk.Label)]
-        self.assertTrue(any("\u4ec5\u8bfb\u53d6" in label for label in labels))
+        submit.assert_called_once()
+        window = self.frame._miniapp_windows[-1]
+        self.assertEqual(window.title(), "\u5c0f\u7a0b\u5e8f\u53d1\u5e03\u914d\u7f6e - -")
+        self.assertTrue(window.bind("<Escape>"))
+        work, success, _failure = submit.call_args.args
+        success((snapshot().releases, {"authorization": "ok", "privacy": "ok", "interfaces": "-"}))
+        self.assertTrue(window.tk.call("after", "info"))
+        self.app.tk.call(window.protocol("WM_DELETE_WINDOW"))
+        self.app.update()
+        self.assertFalse(window.winfo_exists())
+        self.assertNotIn(window, self.frame._miniapp_windows)
+
+    def test_two_release_windows_poll_and_close_independently(self):
+        data = MiniAppSnapshot(origin="https://offline-82.pospal.cn", payments=[], releases=[
+            release_row({"miniAppId": "wx-one", "userId": "store-one", "appType": 1}),
+            release_row({"miniAppId": "wx-two", "userId": "store-two", "appType": 1}),
+        ], release_endpoint="", editable=False)
+        self.frame._miniapp_snapshot = data
+        self.frame._render_miniapp(data)
+        callbacks = []
+        with patch.object(self.frame, "_place_child_window", side_effect=lambda w, *_: w.withdraw()), \
+                patch.object(self.app.async_runner, "submit", side_effect=lambda *args: callbacks.append(args)):
+            self.frame.miniapp_release_tree.selection_set("0")
+            self.frame._show_miniapp_release()
+            first = self.frame._miniapp_windows[-1]
+            self.frame.miniapp_release_tree.selection_set("1")
+            self.frame._show_miniapp_release()
+            second = self.frame._miniapp_windows[-1]
+            self.assertIsNot(first, second)
+            self.assertEqual(len(callbacks), 2)
+            callbacks[0][1]((data.releases, {"authorization": "one", "privacy": "-", "interfaces": "-"}))
+            callbacks[1][1]((data.releases, {"authorization": "two", "privacy": "-", "interfaces": "-"}))
+        self.assertTrue(first.tk.call("after", "info"))
+        self.assertTrue(second.tk.call("after", "info"))
+        self.app.tk.call(first.protocol("WM_DELETE_WINDOW"))
+        self.assertFalse(first.winfo_exists())
+        self.assertTrue(second.winfo_exists())
+        self.assertIn(second, self.frame._miniapp_windows)
+        self.app.tk.call(second.protocol("WM_DELETE_WINDOW"))
+
+    def test_submit_review_button_matches_official_help_dialog_and_escape_closes(self):
+        with patch.object(self.frame, "_place_child_window", side_effect=lambda w, *_: w.withdraw()):
+            self.frame._show_miniapp_submit_help()
+        window = self.frame._miniapp_windows[-1]
+        labels = [w.cget("text") for w in window.winfo_children()[0].winfo_children() if isinstance(w, ttk.Label)]
+        self.assertTrue(any("\u540e\u53f0\u5f53\u524d\u201c\u63d0\u4ea4\u5ba1\u6838\u201d\u5165\u53e3\u53ea\u663e\u793a\u6b64\u8bf4\u660e" in label for label in labels))
+        self.assertTrue(window.bind("<Escape>"))
+        self.app.tk.call(window.protocol("WM_DELETE_WINDOW"))
+        self.app.update()
+        self.assertFalse(window.winfo_exists())
 
     def test_release_poll_starts_immediately_and_reschedules_on_five_second_cadence(self):
         self.frame._miniapp_snapshot = snapshot()
