@@ -222,6 +222,35 @@ class MiniAppHiddenTkTests(unittest.TestCase):
         self.frame._hide_miniapp_release_tooltip()
         self.assertIsNone(self.frame._miniapp_release_tooltip)
 
+    def test_audit_in_progress_hover_shows_withdrawal_guidance(self):
+        source = {"miniAppId": "wx-offline-test", "userId": "store-offline", "appType": 1,
+                  "latestAuditStatus": {"auditid": 21, "status": 2},
+                  "lastSubmitRecord": {"createdDatetime": "2026-12-21 14:00:00",
+                                        "miniAppTemplateVersion": "2.0.1"}}
+        data = MiniAppSnapshot(origin="https://offline-82.pospal.cn", payments=[],
+                               releases=[release_row(source)], release_endpoint="", editable=False)
+        self.frame._miniapp_snapshot = data
+        self.frame._render_miniapp(data)
+        tree = self.frame.miniapp_release_tree
+        callbacks = []
+        event = SimpleNamespace(x=220, y=30, x_root=260, y_root=140)
+        with patch.object(tree, "identify_region", return_value="cell"), \
+                patch.object(tree, "identify_column", return_value="#2"), \
+                patch.object(tree, "identify_row", return_value="0"), \
+                patch.object(tree, "after", side_effect=lambda delay, cb: callbacks.append(cb) or "tip-2"):
+            self.frame._miniapp_release_motion(event)
+        self.assertEqual(len(callbacks), 1)
+        callbacks[0]()
+        tooltip = self.frame._miniapp_release_tooltip
+        self.assertIsNotNone(tooltip)
+        label = next(widget for widget in tooltip.winfo_children() if isinstance(widget, tk.Label))
+        text = label.cget("text")
+        self.assertIn("\u5ba1\u6838\u72b6\u6001\uff1a\u5ba1\u6838\u4e2d", text)
+        self.assertIn("\u64a4\u56de\u5ba1\u6838\u8bf4\u660e", text)
+        self.assertIn("\u4e0d\u8d85\u8fc75\u6b21", text)
+        self.assertIn("\u4e0d\u8d85\u8fc710\u6b21", text)
+        self.frame._hide_miniapp_release_tooltip()
+
     def test_config_opens_native_independent_window_and_starts_async_refresh(self):
         self.frame._miniapp_snapshot = data = snapshot()
         self.frame._render_miniapp(data)
@@ -336,6 +365,10 @@ class MiniAppHiddenTkTests(unittest.TestCase):
         self.frame._miniapp_snapshot = snapshot()
         self.frame._activate_miniapp_panel()
         token = self.frame._miniapp_poll_token
+        # The poll is invoked manually below, so consume its actual scheduled
+        # callback first instead of leaking it into the next test's Tcl loop.
+        self.frame.after_cancel(self.frame._miniapp_poll_after)
+        self.frame._miniapp_poll_after = None
         scheduled = []
         self.frame._miniapp_poll_busy = True
         with patch.object(self.frame, "after", side_effect=lambda delay, callback: scheduled.append((delay, callback)) or "poll-next"), \

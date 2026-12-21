@@ -290,7 +290,7 @@ class MiniAppPanelMixin:
         self._miniapp_context_menu(event, self.miniapp_release_tree, self.miniapp_release_menu)
 
     def _miniapp_release_motion(self, event: tk.Event) -> None:
-        """Show observed audit metadata only while hovering a failed-status cell."""
+        """Show observed audit metadata while hovering a failed or in-progress audit cell."""
         tree = self.miniapp_release_tree
         row_id = tree.identify_row(event.y)
         if (tree.identify_region(event.x, event.y) != "cell"

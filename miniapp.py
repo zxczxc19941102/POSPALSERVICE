@@ -85,7 +85,10 @@ def release_row(source: dict) -> dict[str, str]:
     submit_version = display(submitted.get("miniAppTemplateVersion")) if status in {
         "\u5ba1\u6838\u901a\u8fc7", "\u5ba1\u6838\u5931\u8d25", "\u5ba1\u6838\u4e2d", "\u5df2\u64a4\u56de"} else "-"
     audit_tooltip = ""
-    if status == "\u5ba1\u6838\u5931\u8d25":
+    # Expose details for both actionable audit states; the in-progress withdrawal
+    # guidance was copied from the supplied backend screenshot, not inferred as a failure reason.
+    if ((state == 1 and status == "\u5ba1\u6838\u5931\u8d25")
+            or (state == 2 and (status == "\u5ba1\u6838\u4e2d" or secondary == "\u5ba1\u6838\u4e2d"))):
         audit_names = {0: "\u5ba1\u6838\u901a\u8fc7", 1: "\u5ba1\u6838\u5931\u8d25", 2: "\u5ba1\u6838\u4e2d",
                        3: "\u5df2\u64a4\u56de", 4: "\u5ba1\u6838\u5ef6\u540e"}
         audit_status = audit_names.get(state, display(state))
@@ -94,7 +97,9 @@ def release_row(source: dict) -> dict[str, str]:
             f"\u63d0\u5ba1\u65f6\u95f4\uff1a{display(submitted.get('createdDatetime'))}\n"
             f"\u5ba1\u6838ID\uff1a{display(audit.get('auditid'))}\n"
             f"\u5ba1\u6838\u72b6\u6001\uff1a{audit_status}\n"
-            f"\u62d2\u7edd\u539f\u56e0\uff1a{display(audit.get('reason'))}"
+            + (f"\u62d2\u7edd\u539f\u56e0\uff1a{display(audit.get('reason'))}"
+               if state == 1 else
+               "\u64a4\u56de\u5ba1\u6838\u8bf4\u660e\uff1a\u7a0b\u5e8f\u5ba1\u6838\u64a4\u56de\uff0c\u5355\u4e2a\u8d26\u53f7\u6bcf\u5929\u5ba1\u6838\u64a4\u56de\u6b21\u6570\u6700\u591a\u4e0d\u8d85\u8fc75\u6b21\uff0c\u4e00\u4e2a\u6708\u4e0d\u8d85\u8fc710\u6b21")
         )
     return {
         "config_id": display(source.get("id")),

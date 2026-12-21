@@ -253,7 +253,29 @@ class MiniAppReleaseMappingTests(unittest.TestCase):
                          "\u63d0\u4ea4\u7248\u672c\uff1a1.0.874.9\n\u63d0\u5ba1\u65f6\u95f4\uff1a2026-12-21 13:52:27\n"
                          "\u5ba1\u6838ID\uff1a13\n\u5ba1\u6838\u72b6\u6001\uff1a\u5ba1\u6838\u5931\u8d25\n"
                          "\u62d2\u7edd\u539f\u56e0\uff1a\u62d2\u7edd\u539f\u56e0\uff1a\u4fe1\u606f\u4e0d\u7b26<br>(1)\u8bf7\u68c0\u67e5\u5c0f\u7a0b\u5e8f\u7c7b\u76ee")
-        self.assertEqual(release_row(self.row(state=2))["audit_tooltip"], "")
+    def test_audit_in_progress_tooltip_uses_metadata_and_withdrawal_guidance(self):
+        in_progress = release_row(self.row(state=2))
+        self.assertIn("\u5ba1\u6838\u72b6\u6001\uff1a\u5ba1\u6838\u4e2d", in_progress["audit_tooltip"])
+        self.assertIn("\u64a4\u56de\u5ba1\u6838\u8bf4\u660e\uff1a", in_progress["audit_tooltip"])
+        self.assertIn("\u4e0d\u8d85\u8fc75\u6b21", in_progress["audit_tooltip"])
+        self.assertIn("\u4e0d\u8d85\u8fc710\u6b21", in_progress["audit_tooltip"])
+        self.assertNotIn("\u62d2\u7edd\u539f\u56e0", in_progress["audit_tooltip"])
+
+    def test_new_upload_with_in_progress_secondary_status_retains_audit_tooltip(self):
+        row = release_row(self.row(state=2, uploaded="2026-12-03 10:00:00",
+                                   published="2026-12-01 10:00:00"))
+        self.assertEqual(row["status"], "待提交 / 审核中")
+        self.assertIn("审核状态：审核中", row["audit_tooltip"])
+        self.assertEqual(row["action"], "提交审核")
+
+    def test_no_tooltip_for_other_states_or_unauthorized_response(self):
+        for state in (0, 3, 4, 999):
+            with self.subTest(state=state):
+                self.assertEqual(release_row(self.row(state=state))["audit_tooltip"], "")
+        source = self.row(state=1)
+        source["latestAuditStatus"]["reason"] = "未授权"
+        self.assertEqual(release_row(source)["audit_tooltip"], "")
+        self.assertEqual(release_row({})["audit_tooltip"], "")
 
     def test_other_audit_states_and_unauthorized(self):
         for code, expected in ((1, "审核失败"), (2, "审核中"), (3, "已撤回"), (4, "审核延后")):
