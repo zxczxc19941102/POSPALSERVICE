@@ -38,7 +38,7 @@ class BackendPanelMixin(CashierPermissionsMixin):
             button = ttk.Button(toolbar, text="获取" + title, style="Primary.TButton", command=lambda k=kind: self._fetch_management(k))
             button.pack(side="left")
             if kind == "cashiers":
-                ttk.Button(toolbar, text="设置收银员权限", command=self._open_cashier_permissions).pack(side="left", padx=(8, 0))
+                ttk.Button(toolbar, text="设置收银员权限", style="Primary.TButton", command=self._open_cashier_permissions).pack(side="left", padx=(8, 0))
             search = tk.StringVar(master=self, value="")
             entry = ttk.Entry(toolbar, textvariable=search, width=28)
             entry.pack(side="left", padx=8)

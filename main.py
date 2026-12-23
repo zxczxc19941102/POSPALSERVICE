@@ -3711,7 +3711,7 @@ def run_silent_self_test(report_path: str, *, station_verified: bool = False) ->
             app.update()
         report["PASS_skin_choices"] = len(app.theme_manager.labels) == len(PALETTES) and str(frame.theme_selector.cget("state")) == "readonly"
         report["PASS_skin_preserves_state"] = frame.catalog_pane is original_pane and str(frame.trial_btn.cget("state")) == original_state
-        app.theme_manager.apply("blue")
+        app.theme_manager.apply("gold")
         report["PASS_report_panels"] = len(frame._report_widgets) == 9
         report["PASS_report_read_allowlist"] = all(s.content in ReportReader.ALLOWED for s in SPECS.values())
         report["PASS_backend_panels"] = len(frame._management_widgets) == 4

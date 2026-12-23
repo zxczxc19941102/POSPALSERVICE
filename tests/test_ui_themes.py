@@ -55,29 +55,28 @@ class ThemeTests(unittest.TestCase):
                     self.assertEqual(style.lookup(name, 'foreground', ('selected',)), '#ffffff')
                     self.assertNotEqual(style.lookup(name, 'background'), selected)
                     self.assertNotEqual(style.lookup(name, 'foreground', ('disabled',)), '#ffffff')
-                    if key == 'gold':
-                        self.assertEqual(selected, '#E6A23C')
-                    else:
-                        self.assertGreaterEqual(contrast(selected, '#ffffff'), 4.5)
+                    self.assertEqual(selected, '#E6A23C')
                     self.assertGreaterEqual(contrast(palette.tab, palette.text), 4.5)
                 self.assertGreaterEqual(int(style.lookup('Module.TNotebook.Tab', 'padding')[1]), 8)
         self.save.assert_not_called()
 
-    def test_gold_palette_matches_requested_core_tokens_and_preserves_green_skin(self):
+    def test_gold_is_the_only_palette_and_matches_requested_core_tokens(self):
         gold = PALETTES['gold']
         self.assertEqual((gold.background, gold.surface, gold.text, gold.muted, gold.accent),
                          ('#FFFFFF', '#FFFFFF', '#303133', '#909399', '#E6A23C'))
-        self.assertEqual(PALETTES['green'].label, '\u6e05\u65b0\u7eff')
-        self.assertIn('Gold', self.manager.labels)
-        self.assertEqual(self.manager.labels[-1], 'Gold')
+        self.assertEqual(tuple(PALETTES), ('gold',))
+        self.assertEqual(DEFAULT_THEME, 'gold')
+        self.assertEqual(self.manager.labels, ('GOLD',))
+        self.assertEqual({name for name in self.manager.style.theme_names()
+                          if name.startswith('pospal_')}, {'pospal_gold'})
 
     def test_gold_display_name_keeps_existing_persisted_theme_key(self):
         self.load.return_value = {"ui_theme": "gold"}
         restored = ThemeManager(self.root, self.load, self.save, 'TkDefaultFont')
         self.assertEqual(restored.current, 'gold')
-        self.assertEqual(restored.palette.label, 'Gold')
+        self.assertEqual(restored.palette.label, 'GOLD')
         self.assertNotIn('\u91d1\u9ec4\u8272', restored.labels)
-        restored.choose('Gold')
+        restored.choose('GOLD')
         self.assertTrue(restored.wait_for_persistence())
         self.assertEqual(self.save.call_args.args[0]['ui_theme'], 'gold')
 
@@ -128,19 +127,18 @@ class ThemeTests(unittest.TestCase):
         self.assertEqual(sizes[0][3], 28)
         button.destroy()
 
-    def test_existing_non_gold_button_palettes_retain_their_colors(self):
-        for key, palette in PALETTES.items():
-            if key == 'gold':
-                continue
-            with self.subTest(theme=key):
+    def test_removed_palette_requests_fall_back_to_gold_button_colors(self):
+        for key in ('blue', 'green', 'purple', 'contrast'):
+            with self.subTest(previous_theme=key):
                 self.manager.apply(key)
+                self.assertEqual(self.manager.current, 'gold')
                 style = self.manager.style
-                for name in ('TButton', 'Primary.TButton', 'Danger.TButton'):
-                    for state in ((), ('active',), ('pressed',), ('disabled',)):
-                        bg = str(style.lookup(name, 'background', state))
-                        fg = str(style.lookup(name, 'foreground', state))
-                        self.assertGreaterEqual(contrast(bg, fg), 4.5)
-                self.assertEqual(style.lookup('Primary.TButton', 'foreground'), palette.accent)
+                self.assertEqual(style.theme_use(), 'pospal_gold')
+                self.assertEqual(style.lookup('Primary.TButton', 'background'), '#E6A23C')
+                self.assertEqual(style.lookup('Primary.TButton', 'foreground'), '#FFFFFF')
+                for name in ('TButton', 'Primary.TButton', 'Gold.TButton', 'Danger.TButton'):
+                    self.assertEqual(style.lookup(name, 'background', ('disabled', 'active')), '#F0F2F5')
+                    self.assertEqual(style.lookup(name, 'foreground', ('disabled', 'active')), '#A8ABB2')
 
     def test_new_detail_popup_buttons_inherit_theme_without_changing_disabled_state(self):
         window = tk.Toplevel(self.root)
@@ -155,17 +153,14 @@ class ThemeTests(unittest.TestCase):
                     state = button.state()
                     bg = str(self.manager.style.lookup(name, 'background', state))
                     fg = str(self.manager.style.lookup(name, 'foreground', state))
-                    if key != 'gold':
-                        self.assertGreaterEqual(contrast(bg, fg), 4.5)
-                    else:
-                        self.assertEqual(bg, '#F0F2F5' if button.instate(['disabled']) else '#FFFFFF')
+                    self.assertEqual(bg, '#F0F2F5' if button.instate(['disabled']) else '#FFFFFF')
                 self.assertFalse(enabled.instate(['disabled']))
                 self.assertTrue(disabled.instate(['disabled']))
         finally:
             window.destroy()
 
     def test_unknown_corrupt_and_non_string_preferences_fall_back(self):
-        for value in ('removed-skin', None, [], {'private': 'value'}):
+        for value in ('blue', 'green', 'purple', 'contrast', 'removed-skin', None, [], {'private': 'value'}):
             self.load.return_value = {'ui_theme': value}
             manager = ThemeManager(self.root, self.load, self.save, 'TkDefaultFont')
             self.assertEqual(manager.current, DEFAULT_THEME)
@@ -188,7 +183,7 @@ class ThemeTests(unittest.TestCase):
         self.save.return_value = ('private-dir', 'Token=secret private-dir')
         errors = []
         self.manager.on_persist_error = errors.append
-        self.manager.choose(PALETTES['purple'].label)
+        self.manager.choose(PALETTES['gold'].label)
         self.assertTrue(self.manager.wait_for_persistence())
         self.root.after(50, self.root.quit)
         self.root.mainloop()
@@ -196,7 +191,7 @@ class ThemeTests(unittest.TestCase):
         self.assertIn('\u4fdd\u5b58\u5931\u8d25', errors[0])
         self.assertNotIn('private', errors[0])
         self.assertNotIn('secret', errors[0])
-        self.assertEqual(self.manager.current, 'purple')
+        self.assertEqual(self.manager.current, 'gold')
 
     def test_slow_theme_config_io_does_not_block_tk_event_loop(self):
         import time
@@ -300,6 +295,8 @@ class ThemeAppTests(unittest.TestCase):
     def test_selector_available_signed_out_and_tab_caption_keeps_original_labels(self):
         frame = self.frame
         self.assertEqual(str(frame.theme_selector.cget('state')), 'readonly')
+        self.assertEqual(tuple(frame.theme_selector.cget('values')), ('GOLD',))
+        self.assertEqual(frame.theme_var.get(), 'GOLD')
         for tab in frame.catalog_pane.tabs():
             title = frame.catalog_pane.tab(tab, 'text')
             frame.catalog_pane.select(tab); self.app.update()
@@ -333,11 +330,11 @@ class ThemeAppTests(unittest.TestCase):
                 return str(path), None
             self.app.theme_manager.load = load; self.app.theme_manager.save = save
             self.app.theme_manager.update_config = None
-            self.app.theme_manager.choose(PALETTES['green'].label)
+            self.app.theme_manager.choose(PALETTES['gold'].label)
             self.assertTrue(self.app.theme_manager.wait_for_persistence())
-            self.assertEqual(load(), {**original, 'ui_theme': 'green'})
+            self.assertEqual(load(), {**original, 'ui_theme': 'gold'})
             other = ThemeManager(self.app, load, save, self.app.font_family)
-            self.assertEqual(other.current, 'green')
+            self.assertEqual(other.current, 'gold')
 
     def test_theme_config_uses_appdata_only_and_real_app_restart_restores_choice(self):
         with tempfile.TemporaryDirectory() as folder:
@@ -352,17 +349,17 @@ class ThemeAppTests(unittest.TestCase):
                 REAL_SAVE_CONFIG(original)
                 self.app.theme_manager.load = REAL_LOAD_CONFIG
                 self.app.theme_manager.save = REAL_SAVE_CONFIG
-                self.frame.theme_var.set(PALETTES['purple'].label)
+                self.frame.theme_var.set(PALETTES['gold'].label)
                 self.frame._on_theme_selected()
                 self.assertTrue(self.app.theme_manager.wait_for_persistence())
                 written = REAL_LOAD_CONFIG()
-                self.assertEqual(written, {**original, 'ui_theme': 'purple'})
+                self.assertEqual(written, {**original, 'ui_theme': 'gold'})
                 self.assertEqual(list(appdata.rglob('*.*')), [path])
                 restarted = main.App(silent_smoke=True)
                 try:
                     restarted.update()
-                    self.assertEqual(restarted.theme_manager.current, 'purple')
-                    self.assertEqual(restarted.main_frame.theme_var.get(), PALETTES['purple'].label)
+                    self.assertEqual(restarted.theme_manager.current, 'gold')
+                    self.assertEqual(restarted.main_frame.theme_var.get(), PALETTES['gold'].label)
                     self.assertEqual(restarted.main_frame.login_bar.user_var.get(), 'synthetic')
                 finally:
                     restarted.update()
@@ -412,8 +409,10 @@ class ThemeAppTests(unittest.TestCase):
                          '获取收银员资料', '设置收银员权限'} <= labels)
         for button in controls:
             label = str(button.cget('text'))
-            if label in {'刷新', '切换账号', '设置收银员权限', '关闭', '编辑'}:
+            if label in {'刷新', '切换账号', '关闭', '编辑'}:
                 self.assertIn(str(button.cget('style')), ('', 'TButton'))
+            if label == '设置收银员权限':
+                self.assertEqual(str(button.cget('style')), 'Primary.TButton')
             if label in {'登录', '获取商品', '获取会员', '获取促销', '获取收银员资料', '保存'}:
                 self.assertEqual(str(button.cget('style')), 'Primary.TButton')
         states = {str(button): button.state() for button in controls}
@@ -424,9 +423,39 @@ class ThemeAppTests(unittest.TestCase):
                     name = str(button.cget('style')) or 'TButton'
                     bg = str(self.app.theme_manager.style.lookup(name, 'background', ()))
                     fg = str(self.app.theme_manager.style.lookup(name, 'foreground', ()))
-                    if self.app.theme_manager.current != 'gold':
-                        self.assertGreaterEqual(contrast(bg, fg), 4.5)
+                    self.assertTrue(bg.startswith('#'))
+                    self.assertTrue(fg.startswith('#'))
                     self.assertEqual(button.state(), states[str(button)])
+
+    def test_cashier_permission_button_uses_gold_states_and_retains_its_command(self):
+        page = self.frame._management_widgets['cashiers']['tree'].master.master
+        toolbar = next(child for child in page.winfo_children()
+                       if any(isinstance(item, ttk.Button) for item in child.winfo_children()))
+        button = next(item for item in toolbar.winfo_children()
+                      if isinstance(item, ttk.Button) and item.cget('text') == '设置收银员权限')
+        self.assertEqual(str(button.cget('style')), 'Primary.TButton')
+        fetch_button = self.frame._management_widgets['cashiers']['button']
+        self.assertEqual(str(button.cget('style')), str(fetch_button.cget('style')))
+        style = self.app.theme_manager.style
+        expected = [((), '#E6A23C', '#FFFFFF'),
+                    (('active',), '#EDBE77', '#FFFFFF'),
+                    (('pressed', 'active'), '#C98930', '#FFFFFF'),
+                    (('disabled', 'pressed', 'active'), '#F0F2F5', '#A8ABB2')]
+        for states, background, foreground in expected:
+            with self.subTest(states=states):
+                button.state(['!disabled', '!pressed', '!active'])
+                button.state(states)
+                self.assertEqual(style.lookup('Primary.TButton', 'background', button.state()), background)
+                self.assertEqual(style.lookup('Primary.TButton', 'foreground', button.state()), foreground)
+                for option in ('background', 'foreground', 'bordercolor'):
+                    self.assertEqual(style.lookup(str(button.cget('style')), option, button.state()),
+                                     style.lookup(str(fetch_button.cget('style')), option, button.state()))
+        with patch.object(self.frame, '_set_status') as status:
+            button.invoke()
+            status.assert_not_called()
+            button.state(['!disabled', '!pressed', '!active'])
+            button.invoke()
+            status.assert_called_once_with('请先登录', error=True)
 
     def test_footer_and_all_tab_headers_remain_visible_at_minimum_window_size(self):
         frame = self.frame

@@ -26,13 +26,9 @@ class Palette:
 
 
 PALETTES = {
-    "blue": Palette("经典蓝", "#edf3fa", "#ffffff", "#172b46", "#52657b", "#1856a5", "#dce9fa", "#e0e9f5", "#94abc8", "#d7e7ff"),
-    "green": Palette("清新绿", "#edf5f0", "#ffffff", "#163c30", "#506a5d", "#176748", "#d9eee2", "#deebe3", "#92b29f", "#cfeedd"),
-    "purple": Palette("柔和紫", "#f3eff9", "#ffffff", "#332443", "#695b78", "#694099", "#e9def7", "#e8e0f1", "#ae9bc2", "#e7d7fa"),
-    "contrast": Palette("清晰高对比", "#ffffff", "#ffffff", "#111111", "#404040", "#173d78", "#e1e8f2", "#eeeeee", "#555555", "#cbdcf5"),
-    "gold": Palette("Gold", "#FFFFFF", "#FFFFFF", "#303133", "#909399", "#E6A23C", "#FDF8EF", "#FDF8EF", "#DCDFE6", "#FDF3E1"),
+    "gold": Palette("GOLD", "#FFFFFF", "#FFFFFF", "#303133", "#909399", "#E6A23C", "#FDF8EF", "#FDF8EF", "#DCDFE6", "#FDF3E1"),
 }
-DEFAULT_THEME = "blue"
+DEFAULT_THEME = "gold"
 
 # The supplied palette is the single source of truth for the new skin.
 GOLD_COLORS = {
@@ -47,12 +43,6 @@ GOLD_COLORS = {
     "background": "#FFFFFF", "danger": "#F56C6C", "danger-background": "#FEF0F0",
     "danger-border": "#FBC4C4",
 }
-
-
-def _tint(color: str, amount: float) -> str:
-    """Mix a small amount of theme color into white for quiet action surfaces."""
-    channels = (round(255 + (int(color[i:i + 2], 16) - 255) * amount) for i in (1, 3, 5))
-    return '#' + ''.join(f'{channel:02x}' for channel in channels)
 
 
 def _gold_button_style(role: str = "default", *, compact: bool = False) -> dict:
@@ -97,40 +87,6 @@ def _gold_button_style(role: str = "default", *, compact: bool = False) -> dict:
     if role == "icon":
         configure.update(width=3, padding=0)
     return {"configure": configure, "map": state_rows}
-
-
-def _button_style(p: Palette, role: str = "default", *, compact: bool = False) -> dict:
-    """Build shared semantic button states while preserving legacy non-gold palettes."""
-    if p.accent == "#E6A23C" and p.background == "#FFFFFF":
-        return _gold_button_style(role, compact=compact)
-    if role == "primary":
-        fill, hover, pressed = (_tint(p.accent, amount) for amount in (.08, .14, .20))
-        foreground, border = p.accent, p.accent
-    elif role == "danger":
-        fill, hover, pressed = "#fff5f5", "#ffeaed", "#fbdce1"
-        foreground, border = "#a32e3d", "#b7616b"
-    else:
-        fill, hover, pressed = "#ffffff", "#edf2f7", "#e1e8f0"
-        foreground, border = "#283749", "#718092"
-
-    backgrounds = [("disabled", "#edf0f3"), ("pressed", pressed), ("active", hover)]
-    return {
-        "configure": {
-            "padding": (8, 2), "background": fill, "foreground": foreground,
-            "bordercolor": border, "lightcolor": fill, "darkcolor": fill,
-            "focuscolor": foreground, "borderwidth": 1, "focusthickness": 1,
-            "relief": "solid",
-        },
-        "map": {
-            "background": backgrounds,
-            "foreground": [("disabled", "#5c6978")],
-            "lightcolor": backgrounds, "darkcolor": backgrounds,
-            "bordercolor": [("disabled", "#c2cbd4"), ("focus", p.accent), ("active", foreground)],
-            "focuscolor": [("disabled", "#5c6978")],
-            "relief": [("pressed", "!disabled", "sunken")],
-        },
-    }
-
 
 
 class ThemeManager:
@@ -256,15 +212,15 @@ class ThemeManager:
             "TLabel": {"configure": {"background": p.background, "foreground": p.text}},
             "TLabelframe": {"configure": {"bordercolor": p.border, "relief": "solid", "borderwidth": 1}},
             "TLabelframe.Label": {"configure": {"foreground": p.text, "font": bold}},
-            "TButton": _button_style(p),
-            "Primary.TButton": _button_style(p, "primary"),
-            "Danger.TButton": _button_style(p, "danger"),
-            "Gold.TButton": _button_style(p, "gold"),
-            "Text.TButton": _button_style(p, "text"),
-            "Icon.TButton": _button_style(p, "icon"),
-            "Compact.TButton": _button_style(p, compact=True),
-            "Compact.Primary.TButton": _button_style(p, "primary", compact=True),
-            "Compact.Danger.TButton": _button_style(p, "danger", compact=True),
+            "TButton": _gold_button_style(),
+            "Primary.TButton": _gold_button_style("primary"),
+            "Danger.TButton": _gold_button_style("danger"),
+            "Gold.TButton": _gold_button_style("gold"),
+            "Text.TButton": _gold_button_style("text"),
+            "Icon.TButton": _gold_button_style("icon"),
+            "Compact.TButton": _gold_button_style(compact=True),
+            "Compact.Primary.TButton": _gold_button_style("primary", compact=True),
+            "Compact.Danger.TButton": _gold_button_style("danger", compact=True),
             "TEntry": {"configure": {"fieldbackground": p.surface, "foreground": p.text, "padding": (4, 2)},
                        "map": {"fieldbackground": [("disabled", p.tab), ("readonly", p.surface)],
                                "foreground": [("disabled", "#77818d")]}},
