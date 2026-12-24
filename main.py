@@ -390,6 +390,8 @@ def parse_catalog_rows(content_view: str) -> list[dict[str, str]]:
             item["customer_id"] = attrs["data-id"]
         if attrs.get("data-uid"):
             item["product_uid"] = attrs["data-uid"]
+        if attrs.get("data-spu"):
+            item["spu"] = attrs["data-spu"]
         if item:
             result.append(item)
     return result
@@ -406,6 +408,7 @@ def normalize_product_row(row: dict[str, str]) -> dict[str, str]:
     return {
         "product_id": _catalog_value(row.get("record_id")),
         "product_uid": _catalog_value(row.get("product_uid")),
+        "spu": "" if row.get("spu") in (None, "-") else str(row.get("spu") or "").strip(),
         "barcode": _catalog_value(row.get("barcode")),
         "name": _catalog_value(row.get("name")),
         "category": _catalog_value(row.get("categoryName")),
@@ -1353,6 +1356,94 @@ class PospalClient:
             raise PospalError("获取%s失败：%s" % (label, strip_tags(str(message or "服务器未提供原因"))))
         return data
 
+    def get_product_delete_preflight(self, product_id: str) -> dict[str, object]:
+        """Read the official product-delete blockers and promotion warning data."""
+        product_id = str(product_id or "").strip()
+        if not product_id or product_id == "-":
+            raise PospalError("当前商品缺少后台标识，无法删除")
+        page_url = self.account_origin + "/Product/Manage"
+        detail = self._catalog_json(self._request(
+            "POST", self.account_origin + "/Product/FindProduct",
+            headers={"Referer": page_url}, data={"productId": product_id}), "商品删除检查")
+        product = detail.get("product")
+        if not isinstance(product, dict):
+            raise ParseError("商品删除检查结果缺少商品数据")
+        bound_pass_names = product.get("BindPassProductNames")
+        if not isinstance(bound_pass_names, list):
+            raise ParseError("商品次卡关联信息无法核实，已取消删除")
+        names = [strip_tags(str(value)).strip() for value in bound_pass_names if str(value).strip()]
+        if names:
+            raise PospalError("该商品关联次卡，请先删除对应次卡：" + "、".join(names[:8]))
+        if product.get("isPassPromotionProduct") is True:
+            raise PospalError("该商品是次卡商品，请先删除对应次卡")
+
+        combo = self._catalog_json(self._request(
+            "POST", self.account_origin + "/Promotion/CheckHasAvailablePromotionCombo",
+            headers={"Referer": page_url}, data={"productId": product_id}), "商品套餐关联检查")
+        if not isinstance(combo.get("hasAvailablePromotionCombo"), bool):
+            raise ParseError("商品套餐检查返回不完整，已取消删除")
+        if not isinstance(product.get("isPassPromotionProduct"), bool) or "showType" not in detail:
+            raise ParseError("商品删除范围无法核实，已取消删除")
+        show_type = str(detail.get("showType")).strip()
+        if show_type not in {"0", "1", "2"}:
+            raise ParseError("当前商品类型尚未适配删除，请前往后台核对")
+        is_default_spec = str(product.get("attribute7") or "0").strip() == "1"
+        is_multi_color_size = show_type == "2"
+        spu = str(product.get("attribute5") or "").strip()
+        try:
+            total_record = max(0, int(combo.get("totalRecord", 0)))
+        except (TypeError, ValueError):
+            total_record = 0
+        return {
+            "product_id": product_id,
+            "spu": spu,
+            "remove_group": bool(spu and (is_default_spec or is_multi_color_size)),
+            "is_default_spec": is_default_spec,
+            "is_multi_color_size": is_multi_color_size,
+            "has_available_combo": combo.get("hasAvailablePromotionCombo") is True,
+            "rule_name": strip_tags(str(combo.get("ruleName") or "")).strip(),
+            "combo_count": total_record,
+        }
+
+    def delete_product(self, product_id: str, *, allow_available_combo: bool = False,
+                       confirmed_preflight: dict[str, object] | None = None) -> dict[str, object]:
+        """Recheck official blockers, then delete one product using the observed contract."""
+        product_id = str(product_id or "").strip()
+        preflight = self.get_product_delete_preflight(product_id)
+        if preflight["has_available_combo"] and (
+                not allow_available_combo or confirmed_preflight is None):
+            raise PospalError("该商品已关联可用套餐，请核对并确认后重试")
+        scope_keys = ("product_id", "spu", "remove_group", "is_default_spec", "is_multi_color_size",
+                      "has_available_combo", "rule_name", "combo_count")
+        if confirmed_preflight is not None and any(
+                preflight.get(key) != confirmed_preflight.get(key) for key in scope_keys):
+            raise PospalError("商品删除范围或套餐关联已变化，请重新选择并确认")
+        if preflight["remove_group"] and confirmed_preflight is None:
+            raise PospalError("后台会关联删除同组规格，请先核对并确认删除范围")
+        page_url = self.account_origin + "/Product/Manage"
+        result = self._catalog_json(self._request(
+            "POST", self.account_origin + "/Product/DeleteProduct",
+            headers={"Referer": page_url},
+            data={"productId": product_id, "getSyncStores": "true"}), "商品删除")
+        stores = result.get("syncStores")
+        return {
+            "product_id": product_id,
+            "spu": str(preflight.get("spu") or ""),
+            "remove_group": preflight.get("remove_group") is True,
+            "sync_store_count": len(stores) if isinstance(stores, list) else 0,
+        }
+
+    def delete_customer(self, number: str) -> dict[str, str]:
+        """Delete one member by the exact string member number used by the official page."""
+        number = str(number or "").strip()
+        if not number or number == "-":
+            raise PospalError("当前会员缺少有效会员号，无法删除")
+        page_url = self.account_origin + "/Customer/Manage"
+        self._catalog_json(self._request(
+            "POST", self.account_origin + "/Customer/DeleteCustomer",
+            headers={"Referer": page_url}, data={"number": number}), "会员删除")
+        return {"number": number}
+
     def get_product_detail(self, product_id: str) -> dict[str, object]:
         """Read one product plus printer catalogs; never sends a write request."""
         if not str(product_id or "").strip():
@@ -2036,6 +2127,8 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self._sort_titles: dict[str, dict[str, str]] = {}
         self._detail_tokens: dict[str, object] = {}
         self._detail_busy: set[str] = set()
+        self._catalog_delete_tokens: dict[str, object] = {}
+        self._catalog_delete_busy: set[str] = set()
         self._build()
         self._set_locked(True)  # 不登录则无法使用
 
@@ -2286,6 +2379,8 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self.product_search_var.trace_add("write", lambda *_args: self._schedule_product_search())
         self.product_menu = tk.Menu(self.product_tree, tearoff=False)
         self.product_menu.add_command(label="查看商品详情", command=self._show_selected_product)
+        self.product_menu.add_separator()
+        self.product_menu.add_command(label="\u5220\u9664\u5546\u54c1", command=self._delete_selected_product)
         self.product_tree.bind("<Button-3>", self._show_product_menu)
         self.catalog_pane.add(panel, text="商品资料")
 
@@ -2330,6 +2425,8 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self.customer_search_var.trace_add("write", lambda *_args: self._render_customers())
         self.customer_menu = tk.Menu(self.customer_tree, tearoff=False)
         self.customer_menu.add_command(label="查看会员详情", command=self._show_selected_customer)
+        self.customer_menu.add_separator()
+        self.customer_menu.add_command(label="\u5220\u9664\u4f1a\u5458", command=self._delete_selected_customer)
         self.customer_tree.bind("<Button-3>", self._show_customer_menu)
         self.catalog_pane.add(panel, text="会员资料")
 
@@ -2449,6 +2546,9 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
             return "break"
         self.product_tree.selection_set(item)
         self.product_tree.focus(item)
+        self.product_menu.entryconfigure("删除商品", state="normal" if (
+            self._logged_in and "products" not in self._catalog_delete_busy
+            and "products" not in self._catalog_busy) else "disabled")
         self.product_menu.tk_popup(event.x_root, event.y_root)
         return "break"
 
@@ -2458,8 +2558,182 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
             return "break"
         self.customer_tree.selection_set(item)
         self.customer_tree.focus(item)
+        self.customer_menu.entryconfigure("删除会员", state="normal" if (
+            self._logged_in and "customers" not in self._catalog_delete_busy
+            and "customers" not in self._catalog_busy) else "disabled")
         self.customer_menu.tk_popup(event.x_root, event.y_root)
         return "break"
+
+    def _catalog_delete_callback_valid(self, kind: str, token: object, account: str) -> bool:
+        return (not self._global_stopped and self._logged_in
+                and self._catalog_delete_tokens.get(kind) is token
+                and self._account_key() == account)
+
+    def _begin_catalog_delete(self, kind: str) -> tuple[object, str] | None:
+        if self._global_stopped or not self._logged_in:
+            self._set_status("请先登录" if not self._logged_in else "当前操作已停止", error=True)
+            return None
+        if kind in self._catalog_delete_busy:
+            return None
+        if kind in self._catalog_busy:
+            self._set_status("正在读取资料，请等待本次加载结束后再删除", error=True)
+            return None
+        token = object()
+        account = self._account_key()
+        self._catalog_delete_tokens[kind] = token
+        self._catalog_delete_busy.add(kind)
+        self._sync_catalog_buttons()
+        return token, account
+
+    def _finish_catalog_delete(self, kind: str, token: object, account: str) -> bool:
+        if not self._catalog_delete_callback_valid(kind, token, account):
+            return False
+        self._catalog_delete_tokens.pop(kind, None)
+        self._catalog_delete_busy.discard(kind)
+        self._sync_catalog_buttons()
+        return True
+
+    def _delete_selected_product(self) -> None:
+        selected = self.product_tree.selection()
+        if not selected:
+            return
+        row = dict(self._product_tree_rows.get(selected[0]) or {})
+        if not row:
+            return
+        product_id = row.get("product_id", "")
+        if not product_id or product_id == "-":
+            self._set_status("该商品缺少后台标识，无法删除", error=True)
+            return
+        state = self._begin_catalog_delete("products")
+        if state is None:
+            return
+        token, account = state
+        self._set_status("正在核对商品删除条件…")
+        client = self.app.get_client()
+        self.app.async_runner.submit(
+            lambda: client.get_product_delete_preflight(product_id),
+            lambda result: self._on_product_delete_preflight(token, account, row, result),
+            lambda exc: self._on_catalog_delete_error("products", token, account, exc,
+                                                       phase="preflight"),
+        )
+
+    def _on_product_delete_preflight(self, token: object, account: str,
+                                     row: dict[str, str], result: dict[str, object]) -> None:
+        if not self._catalog_delete_callback_valid("products", token, account):
+            return
+        lines = [f"确定删除商品：{row.get('name') or '-'}？",
+                 f"条码：{row.get('barcode') or '-'}", "删除后无法恢复。"]
+        if result.get("remove_group") is True:
+            if result.get("is_default_spec") is True:
+                lines.append("该商品是默认规格，后台会同时删除其它规格。")
+            elif result.get("is_multi_color_size") is True:
+                lines.append("该商品属于颜色/尺码商品，后台会同时删除同货号下的商品，无法恢复。")
+        if result.get("has_available_combo") is True:
+            rule_name = str(result.get("rule_name") or "套餐")
+            count = result.get("combo_count")
+            count_text = f"等{count}个" if isinstance(count, int) and count > 1 else ""
+            lines.append(f"该商品是“{rule_name}”{count_text}套餐的子商品，删除后套餐点单价格可能失效。")
+        prompt = "\n".join(lines)
+        if not messagebox.askyesno("删除商品确认", prompt, parent=self.winfo_toplevel(),
+                                   default=messagebox.NO):
+            self._finish_catalog_delete("products", token, account)
+            self._set_status("已取消商品删除")
+            return
+        if not self._catalog_delete_callback_valid("products", token, account):
+            return
+        product_id = str(row.get("product_id") or "")
+        allow_combo = result.get("has_available_combo") is True
+        self._set_status("正在删除商品…")
+        client = self.app.get_client()
+        confirmed = dict(result)
+        self.app.async_runner.submit(
+            lambda: client.delete_product(product_id, allow_available_combo=allow_combo,
+                                          confirmed_preflight=confirmed),
+            lambda deleted: self._on_product_deleted(token, account, row, deleted),
+            lambda exc: self._on_catalog_delete_error("products", token, account, exc),
+        )
+
+    def _on_product_deleted(self, token: object, account: str, row: dict[str, str],
+                            result: dict[str, object]) -> None:
+        if not self._finish_catalog_delete("products", token, account):
+            return
+        product_id = str(result.get("product_id") or row.get("product_id") or "")
+        spu = str(result.get("spu") or row.get("spu") or "")
+        remove_group = result.get("remove_group") is True and bool(spu)
+        self._products = [
+            item for item in self._products
+            if str(item.get("product_id") or "") != product_id
+            and not (remove_group and str(item.get("spu") or "") == spu)
+        ]
+        # A default-spec deletion can remove more server records than the loaded
+        # list contains. Invalidate totals rather than presenting a guessed count.
+        self._product_total_token = None
+        self._product_total = None
+        self._product_summary = None
+        self.product_total_var.set("商品数量已变化，请刷新数量")
+        self._sync_product_count_button()
+        self._render_products()
+        self._show_product_metrics("删除后请刷新数量")
+        sync_count = result.get("sync_store_count")
+        message = "商品删除成功，当前列表已更新"
+        if isinstance(sync_count, int) and sync_count > 0:
+            message += f"；后台提示有{sync_count}个同步门店，请到后台核对同步状态"
+        self._set_status(message, error=isinstance(sync_count, int) and sync_count > 0)
+
+    def _delete_selected_customer(self) -> None:
+        selected = self.customer_tree.selection()
+        if not selected:
+            return
+        row = dict(self._customer_tree_rows.get(selected[0]) or {})
+        if not row:
+            return
+        number = str(row.get("number") or "").strip()
+        if not number or number == "-":
+            self._set_status("该会员缺少会员号，无法删除", error=True)
+            return
+        state = self._begin_catalog_delete("customers")
+        if state is None:
+            return
+        token, account = state
+        prompt = (f"确定删除会员：{row.get('name') or '-'}？\n会员号：{number}\n"
+                  "删除后该会员号不能再次使用；如需恢复，请到后台操作日志处理。")
+        if not messagebox.askyesno("删除会员确认", prompt, parent=self.winfo_toplevel(),
+                                   default=messagebox.NO):
+            self._finish_catalog_delete("customers", token, account)
+            self._set_status("已取消会员删除")
+            return
+        if not self._catalog_delete_callback_valid("customers", token, account):
+            return
+        self._set_status("正在删除会员…")
+        client = self.app.get_client()
+        self.app.async_runner.submit(
+            lambda: client.delete_customer(number),
+            lambda deleted: self._on_customer_deleted(token, account, row, deleted),
+            lambda exc: self._on_catalog_delete_error("customers", token, account, exc),
+        )
+
+    def _on_customer_deleted(self, token: object, account: str, row: dict[str, str],
+                             _result: dict[str, str]) -> None:
+        if not self._finish_catalog_delete("customers", token, account):
+            return
+        number = str(row.get("number") or "")
+        before = len(self._customers)
+        self._customers = [item for item in self._customers if str(item.get("number") or "") != number]
+        removed = max(1, before - len(self._customers))
+        self._render_customers()
+        self.customer_total_var.set(f"当前已读取列表 {len(self._customers)} 条（已删除{removed}条）")
+        self._set_status("会员删除成功，当前列表已更新")
+
+    def _on_catalog_delete_error(self, kind: str, token: object, account: str,
+                                 exc: Exception, *, phase: str = "delete") -> None:
+        if not self._finish_catalog_delete(kind, token, account):
+            return
+        label = "商品" if kind == "products" else "会员"
+        if phase == "preflight":
+            message = f"无法核实{label}删除条件，未提交删除请求：{str(exc) or '读取失败'}"
+        else:
+            message = f"{label}删除结果未确认；请先重新获取列表核对，勿立即重复删除：{str(exc) or '请求失败'}"
+        self._set_status(message, error=True)
 
     def _detail_callback_valid(self, kind: str, token: object, account: str) -> bool:
         return (not self._global_stopped and self._detail_tokens.get(kind) is token
@@ -2836,6 +3110,8 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self._product_search_after = self.after(150, self._render_products)
 
     def _clear_catalog_data(self) -> None:
+        self._catalog_delete_tokens.clear()
+        self._catalog_delete_busy.clear()
         self._clear_backend_data()
         self._clear_reports_data()
         """????????????????????"""
@@ -2868,8 +3144,8 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
 
     def _sync_catalog_buttons(self) -> None:
         enabled = self._logged_in and not self._global_stopped
-        self.product_fetch_btn.config(state="normal" if enabled and "products" not in self._catalog_busy else "disabled")
-        self.customer_fetch_btn.config(state="normal" if enabled and "customers" not in self._catalog_busy else "disabled")
+        self.product_fetch_btn.config(state="normal" if enabled and "products" not in self._catalog_busy and "products" not in self._catalog_delete_busy else "disabled")
+        self.customer_fetch_btn.config(state="normal" if enabled and "customers" not in self._catalog_busy and "customers" not in self._catalog_delete_busy else "disabled")
         self._sync_promotion_button()
         self._sync_product_count_button()
         self._sync_miniapp_button()
@@ -2879,7 +3155,7 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
             return
         if not self._logged_in:
             self._set_status("\u8bf7\u5148\u767b\u5f55", error=True); return
-        if kind in self._catalog_busy: return
+        if kind in self._catalog_busy or kind in self._catalog_delete_busy: return
         client = self.app.get_client(); token = object(); account = self._account_key()
         if kind == "products":
             self._product_total_token = None
@@ -3030,6 +3306,8 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self._catalog_tokens.clear()
         self._detail_tokens.clear()
         self._detail_busy.clear()
+        self._catalog_delete_tokens.clear()
+        self._catalog_delete_busy.clear()
         self._catalog_busy.clear()
         self._promotion_busy = False
         self._promotion_token = None

@@ -320,10 +320,31 @@ class MiniAppHiddenTkTests(unittest.TestCase):
             submit.assert_called_once()
             _work, success, _failure = submit.call_args.args
             success(snapshot().releases)
-        self.assertEqual(len(scheduled), 1)
+        self.assertEqual(len(scheduled), 2)
         self.assertGreaterEqual(scheduled[0][0], 4900)
         self.assertLessEqual(scheduled[0][0], 5000)
-        self.assertIn("\u0035\u79d2\u81ea\u52a8\u5237\u65b0", self.frame.miniapp_status_var.get())
+        self.assertEqual(scheduled[1][0], 1000)
+        self.assertIn("\u0035\u79d2\u540e\u81ea\u52a8\u5237\u65b0", self.frame.miniapp_status_var.get())
+
+    def test_refresh_countdown_ticks_each_second_and_stops_at_deadline(self):
+        token = self.frame._miniapp_poll_token = object()
+        self.frame._miniapp_countdown_deadline = 105.0
+        self.frame._miniapp_countdown_message = "\u53d1\u5e03\u914d\u7f6e\uff1a1 \u6761"
+        callbacks = []
+        with patch("miniapp_ui.time.monotonic", side_effect=[100.0, 100.0]), \
+                patch.object(self.frame, "after", side_effect=lambda delay, callback: callbacks.append((delay, callback)) or "tick-1"):
+            self.frame._update_miniapp_refresh_countdown(token)
+        self.assertIn("5\u79d2\u540e\u81ea\u52a8\u5237\u65b0", self.frame.miniapp_status_var.get())
+        self.assertEqual(callbacks[0][0], 1000)
+        with patch("miniapp_ui.time.monotonic", side_effect=[101.0, 101.0]), \
+                patch.object(self.frame, "after", side_effect=lambda delay, callback: callbacks.append((delay, callback)) or "tick-2"):
+            callbacks[0][1]()
+        self.assertIn("4\u79d2\u540e\u81ea\u52a8\u5237\u65b0", self.frame.miniapp_status_var.get())
+        with patch("miniapp_ui.time.monotonic", return_value=105.0):
+            callbacks[1][1]()
+        self.assertIn("0\u79d2\u540e\u81ea\u52a8\u5237\u65b0", self.frame.miniapp_status_var.get())
+        self.assertIsNone(self.frame._miniapp_countdown_after)
+        self.frame._stop_miniapp_polling()
 
     def test_switching_away_and_global_stop_cancel_release_poll(self):
         self.frame._miniapp_snapshot = snapshot()
@@ -375,8 +396,7 @@ class MiniAppHiddenTkTests(unittest.TestCase):
                 patch.object(self.app.async_runner, "submit") as submit:
             self.frame._poll_miniapp_releases(token)
         submit.assert_not_called()
-        self.assertEqual(len(scheduled), 1)
-        self.assertEqual(scheduled[0][0], 5000)
+        self.assertEqual([delay for delay, _callback in scheduled], [5000, 1000])
         self.frame._stop_miniapp_polling()
 
     def test_unauthenticated_load_does_not_start_worker(self):

@@ -20,6 +20,9 @@ class MiniAppPanelMixin:
         self._miniapp_poll_token: object | None = None
         self._miniapp_poll_busy = False
         self._miniapp_poll_account = ""
+        self._miniapp_countdown_after: str | None = None
+        self._miniapp_countdown_deadline: float | None = None
+        self._miniapp_countdown_message = ""
         self._miniapp_windows: list[tk.Toplevel] = []
         self._miniapp_release_tooltip_after: str | None = None
         self._miniapp_release_tooltip: tk.Toplevel | None = None
@@ -134,6 +137,14 @@ class MiniAppPanelMixin:
             except tk.TclError:
                 pass
             self._miniapp_poll_after = None
+        if self._miniapp_countdown_after is not None:
+            try:
+                self.after_cancel(self._miniapp_countdown_after)
+            except tk.TclError:
+                pass
+            self._miniapp_countdown_after = None
+        self._miniapp_countdown_deadline = None
+        self._miniapp_countdown_message = ""
         self._miniapp_poll_token = None
         self._miniapp_poll_busy = False
         self._miniapp_poll_account = ""
@@ -153,11 +164,43 @@ class MiniAppPanelMixin:
         if self._account_key() != self._miniapp_poll_account:
             self._stop_miniapp_polling()
             return
-        self._miniapp_poll_after = self.after(max(0, delay_ms),
-                                               lambda: self._poll_miniapp_releases(token))
+        delay_ms = max(0, delay_ms)
+        if self._miniapp_poll_after is not None:
+            try:
+                self.after_cancel(self._miniapp_poll_after)
+            except tk.TclError:
+                pass
+        self._miniapp_poll_after = self.after(delay_ms, lambda: self._poll_miniapp_releases(token))
+        self._miniapp_countdown_message = self.miniapp_status_var.get().split("\uff1b", 1)[0]
+        self._miniapp_countdown_deadline = time.monotonic() + delay_ms / 1000
+        if delay_ms > 0:
+            self._update_miniapp_refresh_countdown(token)
+
+    def _update_miniapp_refresh_countdown(self, token: object) -> None:
+        """Render a one-second countdown without changing the five-second poll cadence."""
+        if (token is not self._miniapp_poll_token or not self._logged_in
+                or self._miniapp_countdown_deadline is None):
+            self._miniapp_countdown_after = None
+            return
+        remaining = max(0, int((self._miniapp_countdown_deadline - time.monotonic()) + 0.999))
+        self.miniapp_status_var.set(
+            f"{self._miniapp_countdown_message}\uff1b{remaining}\u79d2\u540e\u81ea\u52a8\u5237\u65b0")
+        if remaining == 0:
+            self._miniapp_countdown_after = None
+            return
+        self._miniapp_countdown_after = self.after(
+            min(1000, max(1, int((self._miniapp_countdown_deadline - time.monotonic()) * 1000))),
+            lambda: self._update_miniapp_refresh_countdown(token))
 
     def _poll_miniapp_releases(self, token: object) -> None:
         self._miniapp_poll_after = None
+        if self._miniapp_countdown_after is not None:
+            try:
+                self.after_cancel(self._miniapp_countdown_after)
+            except tk.TclError:
+                pass
+            self._miniapp_countdown_after = None
+        self._miniapp_countdown_deadline = None
         if token is not self._miniapp_poll_token or not self._logged_in or not self._miniapp_snapshot:
             return
         if self._account_key() != self._miniapp_poll_account:
@@ -168,6 +211,7 @@ class MiniAppPanelMixin:
             return
         client = self.app.get_client()
         account = self._account_key()
+        self.miniapp_status_var.set("\u6b63\u5728\u5237\u65b0\u53d1\u5e03\u914d\u7f6e\u2026")
         self._miniapp_poll_busy = True
         next_due = time.monotonic() + 5.0
         def schedule_next() -> None:
@@ -184,7 +228,9 @@ class MiniAppPanelMixin:
                 self._miniapp_poll_busy = False
                 self._miniapp_snapshot.releases = rows
                 self._render_miniapp_releases(self._miniapp_snapshot)
-                self.miniapp_status_var.set(f"\u652f\u4ed8\u914d\u7f6e\uff1a{len(self._miniapp_snapshot.payments)} \u6761\uff1b\u53d1\u5e03\u914d\u7f6e\uff1a{len(rows)} \u6761\uff1b5\u79d2\u81ea\u52a8\u5237\u65b0")
+                self.miniapp_status_var.set(
+                    f"\u652f\u4ed8\u914d\u7f6e\uff1a{len(self._miniapp_snapshot.payments)} \u6761"
+                    f"\uff1b\u53d1\u5e03\u914d\u7f6e\uff1a{len(rows)} \u6761")
                 schedule_next()
         def failure(_exc: Exception) -> None:
             if current():
