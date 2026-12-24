@@ -229,9 +229,12 @@ class ReportUiTests(TestCase):
     def result(self, count: int = 2, complete: bool = False) -> ReportPage:
         return ReportPage(('商品名称','条码'),[ReportRow(('商品%d'%i,'00%d'%i)) for i in range(count)],100 if not complete else count,page_size=20,complete=complete)
 
-    def test_layout_preserves_tabs_and_all_nine_grouped_modules(self) -> None:
-        self.assertEqual(len(self.frame.catalog_pane.tabs()),8)
-        self.assertEqual(self.frame.catalog_pane.tab(self.frame.taste_panel, "text"), "\u53e3\u5473\u7ba1\u7406")
+    def test_taste_management_is_responsive_nested_under_products(self) -> None:
+        self.assertEqual(len(self.frame.catalog_pane.tabs()),7)
+        self.assertEqual(self.frame.catalog_pane.tab(self.frame.product_panel, "text"), "\u5546\u54c1\u8d44\u6599")
+        self.assertEqual(self.frame.product_tabs.tab(self.frame.taste_panel, "text"), "\u53e3\u5473\u7ba1\u7406")
+        self.assertEqual(self.frame.taste_panel.grid_columnconfigure(0)['weight'], 1)
+        self.assertEqual(self.frame.taste_panel.grid_rowconfigure(0)['weight'], 1)
         self.assertFalse(self.frame.report_nav.exists("tastes"))
         self.assertEqual(set(self.frame._report_widgets),set(SPECS))
         commands=[w['tree'].cget('yscrollcommand') for w in self.frame._report_widgets.values()]
@@ -242,9 +245,11 @@ class ReportUiTests(TestCase):
                 self.frame.report_nav.selection_set(kind)
                 self.frame._select_report_page()
             self.assertEqual(w['panel'].grid_info()['column'],0)
-        self.frame.catalog_pane.select(self.frame.taste_panel)
+        self.frame.catalog_pane.select(self.frame.product_panel)
+        self.frame.product_tabs.select(self.frame.taste_panel)
         self.app.update()
         self.assertEqual(self.frame._report_widgets['tastes']['panel'].master, self.frame.taste_panel)
+        self.assertEqual(self.frame.current_module_var.get(), "\u5f53\u524d\u6a21\u5757\uff1a\u53e3\u5473\u7ba1\u7406")
 
     def test_fetch_no_duplicates_and_independent_failure(self) -> None:
         with patch.object(ReportReader,'query',return_value=self.result()):
@@ -386,9 +391,13 @@ class ReportUiTests(TestCase):
         f.catalog_pane.select(f.reports_panel);f._report_tab_changed()
         self.app.update()
         self.assertTrue(f._account_details_collapsed)
-        for w in f._report_widgets.values():
-            self.assertGreater(w['tree'].winfo_height(),100)
-            self.assertLessEqual(w['query_button'].winfo_x()+w['query_button'].winfo_width(),w['panel'].winfo_width())
+        for kind, w in f._report_widgets.items():
+            if kind != "tastes":
+                f.report_nav.selection_set(kind)
+                f._select_report_page()
+                self.app.update()
+                self.assertGreater(w['tree'].winfo_height(),100)
+                self.assertLessEqual(w['query_button'].winfo_x()+w['query_button'].winfo_width(),w['panel'].winfo_width())
         f.catalog_pane.select(f.product_panel);f._report_tab_changed()
         self.assertFalse(f._account_details_collapsed)
         f._toggle_account_details()

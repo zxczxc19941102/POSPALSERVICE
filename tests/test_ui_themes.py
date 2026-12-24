@@ -302,8 +302,8 @@ class ThemeAppTests(unittest.TestCase):
             frame.catalog_pane.select(tab); self.app.update()
             self.assertEqual(frame.current_module_var.get(), '当前模块：' + title)
         self.assertEqual(frame.catalog_pane.tab(frame.product_panel, 'text'), '商品资料')
-        self.assertEqual(len(frame.catalog_pane.tabs()), 8)
-        self.assertEqual(frame.catalog_pane.tab(frame.taste_panel, 'text'), '\u53e3\u5473\u7ba1\u7406')
+        self.assertEqual(len(frame.catalog_pane.tabs()), 7)
+        self.assertEqual(frame.product_tabs.tab(frame.taste_panel, 'text'), '\u53e3\u5473\u7ba1\u7406')
 
     def test_all_palettes_preserve_minimum_report_layout(self):
         frame = self.frame
@@ -314,9 +314,18 @@ class ThemeAppTests(unittest.TestCase):
         frame.catalog_pane.select(frame.reports_panel); frame._report_tab_changed()
         for key in PALETTES:
             self.app.theme_manager.apply(key); self.app.update()
-            for widgets in frame._report_widgets.values():
-                self.assertGreater(widgets['tree'].winfo_height(), 100)
-                button = widgets['query_button']
+            for kind, widgets in frame._report_widgets.items():
+                if kind == "tastes":
+                    frame.catalog_pane.select(frame.product_panel)
+                    frame.product_tabs.select(frame.taste_panel)
+                else:
+                    frame.catalog_pane.select(frame.reports_panel)
+                    frame.report_nav.selection_set(kind)
+                    frame._select_report_page()
+                self.app.update()
+                self.assertGreater(widgets["tree"].winfo_height(), 100)
+                button = widgets["query_button"]
+                self.assertLessEqual(button.winfo_x() + button.winfo_width(), widgets["panel"].winfo_width())
                 self.assertLessEqual(button.winfo_x() + button.winfo_width(), widgets['panel'].winfo_width())
 
     def test_preference_saved_to_real_isolated_config_survives_restart(self):

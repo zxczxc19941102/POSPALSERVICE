@@ -2339,8 +2339,12 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
 
     def _update_current_module(self, _event: tk.Event | None = None) -> None:
         selected = self.catalog_pane.select()
-        if selected:
-            self.current_module_var.set("\u5f53\u524d\u6a21\u5757\uff1a" + self.catalog_pane.tab(selected, "text"))
+        if not selected:
+            return
+        title = self.catalog_pane.tab(selected, "text")
+        if selected == str(self.product_panel) and self.product_tabs.select():
+            title = self.product_tabs.tab(self.product_tabs.select(), "text")
+        self.current_module_var.set("\u5f53\u524d\u6a21\u5757\uff1a" + title)
         if hasattr(self, "miniapp_panel"):
             if selected == str(self.miniapp_panel):
                 self._activate_miniapp_panel()
@@ -2348,9 +2352,13 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
                 self._stop_miniapp_polling()
 
     def _build_product_panel(self) -> None:
-        """??????"""
-        self.product_panel = panel = ttk.LabelFrame(self.catalog_pane, text="\u5546\u54c1\u8d44\u6599")
-        panel.grid_columnconfigure(0, weight=1); panel.grid_rowconfigure(2, weight=1)
+        """Build a product workspace with nested product and taste-management tabs."""
+        self.product_panel = ttk.Frame(self.catalog_pane)
+        self.product_tabs = ttk.Notebook(self.product_panel, style="Module.TNotebook")
+        self.product_tabs.pack(fill="both", expand=True)
+        panel = ttk.LabelFrame(self.product_tabs, text="\u5546\u54c1\u8d44\u6599")
+        panel.grid_columnconfigure(0, weight=1)
+        panel.grid_rowconfigure(2, weight=1)
         toolbar = ttk.Frame(panel); toolbar.grid(row=0, column=0, sticky="ew", padx=8, pady=6)
         self.product_search_var = tk.StringVar()
         ttk.Label(toolbar, text="\u641c\u7d22\uff1a").pack(side="left")
@@ -2391,7 +2399,9 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self.product_menu.add_separator()
         self.product_menu.add_command(label="\u5220\u9664\u5546\u54c1", command=self._delete_selected_product)
         self.product_tree.bind("<Button-3>", self._show_product_menu)
-        self.catalog_pane.add(panel, text="商品资料")
+        self.product_tabs.add(panel, text="\u5546\u54c1\u8d44\u6599")
+        self.catalog_pane.add(self.product_panel, text="\u5546\u54c1\u8d44\u6599")
+        self.product_tabs.bind("<<NotebookTabChanged>>", self._update_current_module, add="+")
 
     def _build_customer_panel(self) -> None:
         """Build the member list with an independent count and scrollbar."""
@@ -3144,6 +3154,7 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self._promotion_total = None
         self.catalog_pane.tab(self.product_panel, text="商品资料")
         self.catalog_pane.select(self.product_panel)
+        self.product_tabs.select(0)
         self._products = []; self._customers = []; self._promotions = []
         self._product_tree_rows = {}; self._customer_tree_rows = {}; self._promotion_tree_rows = {}
         self._detail_tokens.clear()
@@ -3295,14 +3306,16 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
                 return
             started = time.perf_counter()
             end = offset
-            while end < len(rows) and end - offset < 40 and time.perf_counter() - started < 0.004:
+            # Keep each Tk callback deliberately short; Treeview insertion cost grows
+            # with large catalogues and the time check alone can overshoot a UI beat.
+            while end < len(rows) and end - offset < 12 and time.perf_counter() - started < 0.002:
                 row = rows[end]
                 iid = kind[:-1] + ":" + str(id(row))
                 row_map[iid] = row
                 tree.insert("", "end", iid=iid,
                             values=tuple(row.get(key, "-") for key in columns))
                 end += 1
-            if progress is not None and (end == len(rows) or end - offset >= 40 or end % 400 == 0):
+            if progress is not None and (end == len(rows) or end - offset >= 12 or end % 400 == 0):
                 progress(end, len(rows))
             if end < len(rows):
                 schedule(lambda next_offset=end: insert_batch(next_offset))
@@ -4062,8 +4075,8 @@ def run_silent_self_test(report_path: str, *, station_verified: bool = False) ->
         complete()
         report["PASS_fast_product_total"] = frame._product_total == 12345 and not frame._products
         report["PASS_product_metrics"] = frame.product_metrics_var.get() == "库存总量：100.50，总进价：120.00，总售价：300.00"
-        report["PASS_catalog_tabs"] = (len(frame.catalog_pane.tabs()) == 8 and
-                                      frame.catalog_pane.tab(frame.taste_panel, "text") == "\u53e3\u5473\u7ba1\u7406")
+        report["PASS_catalog_tabs"] = (len(frame.catalog_pane.tabs()) == 7 and
+                                      frame.product_tabs.tab(frame.taste_panel, "text") == "\u53e3\u5473\u7ba1\u7406")
         original_pane = frame.catalog_pane
         original_state = str(frame.trial_btn.cget("state"))
         for key in PALETTES:

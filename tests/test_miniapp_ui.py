@@ -1,4 +1,4 @@
-"""Hidden Tk tests: account isolation, privacy and main-thread configuration UI."""
+﻿"""Hidden Tk tests: account isolation, privacy and main-thread configuration UI."""
 import threading
 import time
 from types import SimpleNamespace
@@ -32,10 +32,11 @@ class MiniAppHiddenTkTests(unittest.TestCase):
         self.frame._logged_in = True
         self.frame.info = {"username": "offline-only-fixture"}
 
-    def test_new_tab_is_to_the_right_of_promotions_and_scrollbars_are_independent(self):
+    def test_taste_is_nested_under_products_and_miniapp_follows_promotions(self):
         tabs = self.frame.catalog_pane.tabs()
         labels = [self.frame.catalog_pane.tab(tab, "text") for tab in tabs]
-        self.assertEqual(labels[1], "\u53e3\u5473\u7ba1\u7406")
+        self.assertEqual(labels[1], "\u4f1a\u5458\u8d44\u6599")
+        self.assertEqual(self.frame.product_tabs.tab(self.frame.taste_panel, "text"), "\u53e3\u5473\u7ba1\u7406")
         promotions_index = labels.index("\u4fc3\u9500\u6d3b\u52a8")
         self.assertEqual(labels[promotions_index + 1], "\u5c0f\u7a0b\u5e8f\u88c5\u4fee")
         self.assertNotEqual(self.frame.miniapp_pay_tree.cget("yscrollcommand"), self.frame.miniapp_release_tree.cget("yscrollcommand"))

@@ -36,9 +36,14 @@ class ReportsPanelMixin:
         content.grid(row=0, column=1, sticky="nsew")
         content.columnconfigure(0, weight=1)
         content.rowconfigure(0, weight=1)
-        taste_panel = ttk.Frame(self.catalog_pane, padding=(6, 5))
-        self.catalog_pane.insert(1, taste_panel, text="\u53e3\u5473\u7ba1\u7406")
+        # Taste management belongs inside the product workspace, not as a detached
+        # top-level report tab. This also gives it the same responsive content area.
+        taste_panel = ttk.Frame(self.product_tabs, padding=(6, 5))
+        taste_panel.columnconfigure(0, weight=1)
+        taste_panel.rowconfigure(0, weight=1)
+        self.product_tabs.add(taste_panel, text="\u53e3\u5473\u7ba1\u7406")
         self.taste_panel = taste_panel
+        self.product_tabs.bind("<<NotebookTabChanged>>", self._report_tab_changed, add="+")
         for kind, spec in SPECS.items():
             if kind == "tastes":
                 self._build_report_page(taste_panel, kind)
@@ -71,9 +76,11 @@ class ReportsPanelMixin:
         if not self.account_details.winfo_exists():
             return
         # Reuse the reversible compact account header for both space-heavy pages.
-        needs_space = self.catalog_pane.select() in {str(self.reports_panel), str(self.taste_panel),
-                                                                   str(self.miniapp_panel),
-                                                                   str(self.marketing_pane.master)}
+        selected = self.catalog_pane.select()
+        taste_selected = (selected == str(self.product_panel)
+                          and self.product_tabs.select() == str(self.taste_panel))
+        needs_space = (selected in {str(self.reports_panel), str(self.miniapp_panel),
+                                    str(self.marketing_pane.master)} or taste_selected)
         if needs_space and not self._account_details_collapsed:
             self._set_account_details_collapsed(True)
             self._report_auto_collapsed = True
