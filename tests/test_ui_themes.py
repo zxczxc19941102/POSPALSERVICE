@@ -302,7 +302,8 @@ class ThemeAppTests(unittest.TestCase):
             frame.catalog_pane.select(tab); self.app.update()
             self.assertEqual(frame.current_module_var.get(), '当前模块：' + title)
         self.assertEqual(frame.catalog_pane.tab(frame.product_panel, 'text'), '商品资料')
-        self.assertEqual(len(frame.catalog_pane.tabs()), 7)
+        self.assertEqual(len(frame.catalog_pane.tabs()), 8)
+        self.assertEqual(frame.catalog_pane.tab(frame.taste_panel, 'text'), '\u53e3\u5473\u7ba1\u7406')
 
     def test_all_palettes_preserve_minimum_report_layout(self):
         frame = self.frame

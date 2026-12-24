@@ -230,15 +230,21 @@ class ReportUiTests(TestCase):
         return ReportPage(('商品名称','条码'),[ReportRow(('商品%d'%i,'00%d'%i)) for i in range(count)],100 if not complete else count,page_size=20,complete=complete)
 
     def test_layout_preserves_tabs_and_all_nine_grouped_modules(self) -> None:
-        self.assertEqual(len(self.frame.catalog_pane.tabs()),7)
+        self.assertEqual(len(self.frame.catalog_pane.tabs()),8)
+        self.assertEqual(self.frame.catalog_pane.tab(self.frame.taste_panel, "text"), "\u53e3\u5473\u7ba1\u7406")
+        self.assertFalse(self.frame.report_nav.exists("tastes"))
         self.assertEqual(set(self.frame._report_widgets),set(SPECS))
         commands=[w['tree'].cget('yscrollcommand') for w in self.frame._report_widgets.values()]
         self.assertEqual(len(set(commands)),9)
         self.assertFalse(self.app.winfo_ismapped())
         for kind,w in self.frame._report_widgets.items():
-            self.frame.report_nav.selection_set(kind)
-            self.frame._select_report_page()
+            if kind != "tastes":
+                self.frame.report_nav.selection_set(kind)
+                self.frame._select_report_page()
             self.assertEqual(w['panel'].grid_info()['column'],0)
+        self.frame.catalog_pane.select(self.frame.taste_panel)
+        self.app.update()
+        self.assertEqual(self.frame._report_widgets['tastes']['panel'].master, self.frame.taste_panel)
 
     def test_fetch_no_duplicates_and_independent_failure(self) -> None:
         with patch.object(ReportReader,'query',return_value=self.result()):

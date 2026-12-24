@@ -214,7 +214,7 @@ class ProductSummaryHiddenTkTests(unittest.TestCase):
         self.assertNotIn(poll_id, self.app.tk.call("after", "info"))
 
     def test_catalog_tabs_and_scrollbars_remain_independent(self) -> None:
-        self.assertEqual(len(self.frame.catalog_pane.tabs()), 7)
+        self.assertEqual(len(self.frame.catalog_pane.tabs()), 8)
         self.assertIsInstance(self.frame.catalog_pane, main.ttk.Notebook)
         commands = [tree.cget("yscrollcommand") for tree in
                     (self.frame.product_tree, self.frame.customer_tree, self.frame.promotion_tree)]
@@ -228,21 +228,29 @@ class ProductSummaryHiddenTkTests(unittest.TestCase):
         self.frame._products = [{"barcode": "%08d" % index, "name": "康师傅冰红茶", "pinyin": "ksfbhc"}
                                 for index in range(10565)]
         self.frame._render_products()
-        self.assertEqual(len(self.frame.product_tree.get_children()), 200)
-        heartbeat = []
-        self.app.after(0, lambda: heartbeat.append(True))
-        self.pump(lambda: self.frame._product_render_after is None)
-        self.assertTrue(heartbeat)
+        initial_rows = len(self.frame.product_tree.get_children())
+        self.assertGreater(initial_rows, 0)
+        self.assertLessEqual(initial_rows, 200)
+        heartbeat_times = []
+        def heartbeat():
+            heartbeat_times.append(time.monotonic())
+            if self.frame._product_render_after is not None:
+                self.app.after(10, heartbeat)
+        self.app.after(0, heartbeat)
+        self.pump(lambda: self.frame._product_render_after is None, timeout=20)
+        self.assertGreater(len(heartbeat_times), 5)
+        self.assertLess(max(b - a for a, b in zip(heartbeat_times, heartbeat_times[1:])), 0.16)
         self.assertEqual(len(self.frame.product_tree.get_children()), 10565)
         self.frame.product_search_var.set("KSF")
         self.frame._render_products()
-        self.pump(lambda: self.frame._product_render_after is None)
+        self.pump(lambda: self.frame._product_render_after is None, timeout=20)
         self.assertEqual(len(self.frame.product_tree.get_children()), 10565)
         self.frame.product_search_var.set("00010564")
         self.pump(lambda: self.frame._product_search_after is None and self.frame._product_render_after is None)
         self.assertEqual(len(self.frame.product_tree.get_children()), 1)
         self.frame.product_search_var.set("not-found")
         self.frame._render_products()
+        self.pump(lambda: self.frame._product_render_after is None, timeout=20)
         self.assertEqual(self.frame.product_tree.get_children(), ())
         self.assertIn("未找到", self.frame.product_progress_var.get())
         self.client.get_products.assert_not_called()

@@ -53,12 +53,21 @@ class NativeAddressForm(NativeBindingForm):
         self.tree.grid(row=5, column=0, columnspan=2, sticky="ew")
         self.tree.bind("<<TreeviewSelect>>", self.choose)
         self.tree.bind("<Double-1>", self.choose)
+        self.candidates_expanded = False
+        self.candidates_toggle = ttk.Button(self.frame, text="展开候选", command=self.toggle_candidates)
+        self.candidates_toggle.grid(row=6, column=1, sticky="e", pady=(2, 0))
         label = ttk.Label(self.frame, textvariable=self.status, wraplength=300, foreground="#c62828")
-        label.grid(row=6, column=0, columnspan=2, sticky="ew", pady=4)
+        label.grid(row=7, column=0, columnspan=2, sticky="ew", pady=4)
         self.frame.bind("<Configure>", lambda event: label.configure(wraplength=max(100, event.width - 10)))
         self.next = ttk.Button(self.frame, text="保存到后台", style="Primary.TButton", command=self.save)
-        self.next.grid(row=7, column=1, sticky="e", pady=3)
+        self.next.grid(row=8, column=1, sticky="e", pady=3)
         self.submit(self.flow.load, self._loaded)
+
+    def toggle_candidates(self) -> None:
+        """Expand the address results list without resizing the main window."""
+        self.candidates_expanded = not self.candidates_expanded
+        self.tree.configure(height=8 if self.candidates_expanded else 3)
+        self.candidates_toggle.configure(text="收起候选" if self.candidates_expanded else "展开候选")
 
     def _edited(self, *_args: Any) -> None:
         self.selected = None
@@ -146,7 +155,7 @@ class NativeAddressForm(NativeBindingForm):
         self.status.set("正在保存门店地址…")
         def saved(result: dict) -> None:
             self.host._refresh_basic_profile(result["info"])
-            self.status.set(result["message"])
+            self.cancel()
         self.submit(lambda: self.flow.save(model), saved)
 
     def cancel(self) -> None:

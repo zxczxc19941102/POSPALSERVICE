@@ -31,6 +31,7 @@ from ui_themes import PALETTES, ThemeManager
 from ui_scroll import install_mousewheel_support, ScrollViewport
 from html.parser import HTMLParser
 from tkinter import messagebox, ttk
+from typing import Callable
 from tkinter import font as tkfont
 from urllib.parse import urlsplit
 
@@ -2117,6 +2118,8 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self._product_total_token = None
         self._product_render_token = None
         self._product_render_after = None
+        self._catalog_render_tokens: dict[str, object | None] = {}
+        self._catalog_render_jobs: dict[str, str] = {}
         self._product_search_after = None
         self._product_tree_rows: dict[str, dict[str, str]] = {}
         self._customer_tree_rows: dict[str, dict[str, str]] = {}
@@ -3102,18 +3105,23 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         self._sync_product_count_button()
 
     def _cancel_product_render(self) -> None:
-        """Invalidate incremental insertions and queued searches on account changes."""
-        self._product_render_token = None
-        for name in ("_product_render_after", "_product_search_after"):
-            after_id = getattr(self, name)
-            if after_id is not None:
-                self.after_cancel(after_id)
-                setattr(self, name, None)
+        """Invalidate incremental product rendering and queued searches."""
+        self._cancel_catalog_render("products")
+        if self._product_search_after is not None:
+            try:
+                self.after_cancel(self._product_search_after)
+            except tk.TclError:
+                pass
+            self._product_search_after = None
 
     def _schedule_product_search(self) -> None:
         if self._product_search_after is not None:
             self.after_cancel(self._product_search_after)
-        self._product_search_after = self.after(150, self._render_products)
+        def render_search() -> None:
+            self._product_search_after = None
+            self._render_products()
+
+        self._product_search_after = self.after(150, render_search)
 
     def _clear_catalog_data(self) -> None:
         self._catalog_delete_tokens.clear()
@@ -3123,6 +3131,8 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         """????????????????????"""
         self._clear_miniapp_data()
         self._cancel_product_render()
+        self._cancel_catalog_render("customers")
+        self._cancel_catalog_render("promotions")
         self._product_total = None
         self._product_summary = None
         self._show_product_metrics("请先登录")
@@ -3240,69 +3250,130 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
             self.customer_total_var.set("\u4f1a\u5458\u6570\u91cf\u8bfb\u53d6\u5931\u8d25")
         self._set_status(str(exc) or "\u83b7\u53d6\u8d44\u6599\u5931\u8d25", error=True)
 
-    def _render_products(self) -> None:
-        """Insert at most 200 rows per event turn so large catalogues stay responsive."""
-        if not hasattr(self, "product_tree"):
-            return
-        self._cancel_product_render()
-        rows = self._sorted_rows("products", filter_products(self._products, self.product_search_var.get()))
-        children = self.product_tree.get_children()
-        if children:
-            self.product_tree.delete(*children)
-        self._product_tree_rows = {}
+    def _cancel_catalog_render(self, kind: str) -> None:
+        """Invalidate scheduled tree insertions so newer data cannot mix with old rows."""
+        self._catalog_render_tokens[kind] = None
+        after_id = self._catalog_render_jobs.pop(kind, None)
+        if after_id is not None:
+            try:
+                self.after_cancel(after_id)
+            except tk.TclError:
+                pass
+        if kind == "products":
+            self._product_render_token = None
+            self._product_render_after = None
+
+    def _render_catalog_rows(self, kind: str, tree: ttk.Treeview,
+                             rows: list[dict[str, str]],
+                             columns: tuple[str, ...],
+                             progress: Callable[[int, int], None] | None = None,
+                             complete: Callable[[], None] | None = None) -> None:
+        """Clear and repopulate Treeview in short Tk event-loop slices."""
+        self._cancel_catalog_render(kind)
+        old_children = tuple(tree.get_children())
+        row_map: dict[str, dict[str, str]] = {}
+        row_attribute = {"products": "_product_tree_rows",
+                         "customers": "_customer_tree_rows",
+                         "promotions": "_promotion_tree_rows"}[kind]
+        setattr(self, row_attribute, row_map)
         token = object()
-        self._product_render_token = token
-        columns = ("barcode", "name", "category", "buy_price", "sell_price", "member_discount")
+        self._catalog_render_tokens[kind] = token
+        if kind == "products":
+            self._product_render_token = token
+
+        def schedule(callback: Callable[[], None]) -> None:
+            after_id = self.after(1, callback)
+            self._catalog_render_jobs[kind] = after_id
+            if kind == "products":
+                self._product_render_after = after_id
 
         def insert_batch(offset: int = 0) -> None:
-            self._product_render_after = None
-            if self._product_render_token is not token:
+            self._catalog_render_jobs.pop(kind, None)
+            if kind == "products":
+                self._product_render_after = None
+            if self._catalog_render_tokens.get(kind) is not token:
                 return
-            end = min(offset + 200, len(rows))
-            for row in rows[offset:end]:
-                iid = "product:" + str(id(row))
-                self._product_tree_rows[iid] = row
-                self.product_tree.insert("", "end", iid=iid, values=tuple(row.get(key, "-") for key in columns))
+            started = time.perf_counter()
+            end = offset
+            while end < len(rows) and end - offset < 40 and time.perf_counter() - started < 0.004:
+                row = rows[end]
+                iid = kind[:-1] + ":" + str(id(row))
+                row_map[iid] = row
+                tree.insert("", "end", iid=iid,
+                            values=tuple(row.get(key, "-") for key in columns))
+                end += 1
+            if progress is not None and (end == len(rows) or end - offset >= 40 or end % 400 == 0):
+                progress(end, len(rows))
             if end < len(rows):
-                self.product_progress_var.set("已加载 %d 条，正在显示 %d/%d 条" % (len(self._products), end, len(rows)))
-                self._product_render_after = self.after(1, lambda: insert_batch(end))
-            elif "products" not in self._catalog_busy:
-                text = "已加载 %d 条，匹配 %d 条" % (len(self._products), len(rows))
-                if self.product_search_var.get().strip() and not rows:
-                    text += "（未找到匹配商品）"
-                elif not self._products and self._product_total is None:
-                    text = "商品列表尚未加载"
-                elif not self._products and self._product_total:
-                    text = "商品列表尚未加载，点击获取商品"
-                self.product_progress_var.set(text)
-        insert_batch()
+                schedule(lambda next_offset=end: insert_batch(next_offset))
+                return
+            if complete is not None:
+                complete()
+
+        def clear_batch(offset: int = 0) -> None:
+            self._catalog_render_jobs.pop(kind, None)
+            if kind == "products":
+                self._product_render_after = None
+            if self._catalog_render_tokens.get(kind) is not token:
+                return
+            end = min(offset + 64, len(old_children))
+            if end > offset:
+                tree.delete(*old_children[offset:end])
+            if end < len(old_children):
+                schedule(lambda next_offset=end: clear_batch(next_offset))
+                return
+            insert_batch()
+
+        if old_children:
+            schedule(clear_batch)
+        else:
+            insert_batch()
+
+    def _render_products(self) -> None:
+        """Render products in short event-loop slices, even for very large catalogues."""
+        if not hasattr(self, "product_tree"):
+            return
+        rows = self._sorted_rows("products", filter_products(self._products, self.product_search_var.get()))
+        columns = ("barcode", "name", "category", "buy_price", "sell_price", "member_discount")
+
+        def progress(end: int, total: int) -> None:
+            self.product_progress_var.set("\u5546\u54c1\u5171 %d \u4e2a\uff0c\u5df2\u663e\u793a %d/%d \u6761" % (len(self._products), end, total))
+
+        def complete() -> None:
+            if "products" in self._catalog_busy:
+                return
+            text = "\u5546\u54c1\u5171 %d \u4e2a\uff0c\u5f53\u524d\u663e\u793a %d \u6761" % (len(self._products), len(rows))
+            if self.product_search_var.get().strip() and not rows:
+                text += "\uff0c\u672a\u627e\u5230\u5339\u914d\u5546\u54c1"
+            elif not self._products and self._product_total is None:
+                text = "\u8bf7\u5148\u767b\u5f55"
+            elif not self._products and self._product_total:
+                text = "\u5546\u54c1\u5217\u8868\u672a\u8bfb\u53d6\uff0c\u53ef\u624b\u52a8\u83b7\u53d6"
+            self.product_progress_var.set(text)
+
+        self._render_catalog_rows("products", self.product_tree, rows, columns, progress, complete)
 
     def _render_customers(self) -> None:
-        if not hasattr(self, "customer_tree"): return
+        if not hasattr(self, "customer_tree"):
+            return
         rows = self._sorted_rows("customers", filter_customers(self._customers, self.customer_search_var.get()))
-        for item in self.customer_tree.get_children(): self.customer_tree.delete(item)
-        self._customer_tree_rows = {}
-        for row in rows:
-            iid = "customer:" + str(id(row))
-            self._customer_tree_rows[iid] = row
-            self.customer_tree.insert("", "end", iid=iid, values=(row.get("number", "-"), row.get("name", "-"), row.get("tel", "-"), row.get("level", "-"), row.get("balance", "-"), row.get("points", "-")))
+        columns = ("number", "name", "tel", "level", "balance", "points")
+        self._render_catalog_rows("customers", self.customer_tree, rows, columns)
 
     def _render_promotions(self) -> None:
-        """Render downloaded promotions in the selected local sort order."""
+        """Render downloaded promotions in short slices using the selected sort order."""
         if not hasattr(self, "promotion_tree"):
             return
-        for item in self.promotion_tree.get_children():
-            self.promotion_tree.delete(item)
-        self._promotion_tree_rows = {}
         rows = self._sorted_rows("promotions", self._promotions)
-        for row in rows:
-            iid = "promotion:" + str(id(row))
-            self._promotion_tree_rows[iid] = row
-            self.promotion_tree.insert(
-                "", "end", iid=iid,
-                values=(row.get("name", "-"), row.get("promotionTypeName", "-"),
-                        row.get("useRange", "-"), row.get("startDatetime", "-"),
-                        row.get("endDatetime", "-"), strip_tags(row.get("status", "")) or "-"))
+        columns = ("name", "promotionTypeName", "useRange", "startDatetime", "endDatetime")
+
+        def display_rows() -> list[dict[str, str]]:
+            return rows
+
+        # Status contains HTML in the backend; normalize the rows before display.
+        rendered = [dict(row, status=strip_tags(row.get("status", "")) or "-") for row in rows]
+        self._render_catalog_rows("promotions", self.promotion_tree, rendered,
+                                  columns + ("status",))
 
     def _stop_all_operations(self) -> None:
         """Cancel current work, not future manually requested operations."""
@@ -3325,6 +3396,8 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         write_pending = self._profile_token is not None or bool(permission_editor and permission_editor.saving)
         self._stop_backend_work()
         self._stop_reports_work()
+        for kind in ("products", "customers", "promotions"):
+            self._cancel_catalog_render(kind)
         self._busy = False
         self._exit_edit()
         self.save_btn.config(text="保存")
@@ -3989,7 +4062,8 @@ def run_silent_self_test(report_path: str, *, station_verified: bool = False) ->
         complete()
         report["PASS_fast_product_total"] = frame._product_total == 12345 and not frame._products
         report["PASS_product_metrics"] = frame.product_metrics_var.get() == "库存总量：100.50，总进价：120.00，总售价：300.00"
-        report["PASS_catalog_tabs"] = len(frame.catalog_pane.tabs()) == 7
+        report["PASS_catalog_tabs"] = (len(frame.catalog_pane.tabs()) == 8 and
+                                      frame.catalog_pane.tab(frame.taste_panel, "text") == "\u53e3\u5473\u7ba1\u7406")
         original_pane = frame.catalog_pane
         original_state = str(frame.trial_btn.cget("state"))
         for key in PALETTES:

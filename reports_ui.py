@@ -36,7 +36,13 @@ class ReportsPanelMixin:
         content.grid(row=0, column=1, sticky="nsew")
         content.columnconfigure(0, weight=1)
         content.rowconfigure(0, weight=1)
+        taste_panel = ttk.Frame(self.catalog_pane, padding=(6, 5))
+        self.catalog_pane.insert(1, taste_panel, text="\u53e3\u5473\u7ba1\u7406")
+        self.taste_panel = taste_panel
         for kind, spec in SPECS.items():
+            if kind == "tastes":
+                self._build_report_page(taste_panel, kind)
+                continue
             group = "group_" + spec.group
             if not self.report_nav.exists(group):
                 self.report_nav.insert("", "end", iid=group, text=spec.group, open=True)
@@ -65,7 +71,8 @@ class ReportsPanelMixin:
         if not self.account_details.winfo_exists():
             return
         # Reuse the reversible compact account header for both space-heavy pages.
-        needs_space = self.catalog_pane.select() in {str(self.reports_panel), str(self.miniapp_panel),
+        needs_space = self.catalog_pane.select() in {str(self.reports_panel), str(self.taste_panel),
+                                                                   str(self.miniapp_panel),
                                                                    str(self.marketing_pane.master)}
         if needs_space and not self._account_details_collapsed:
             self._set_account_details_collapsed(True)

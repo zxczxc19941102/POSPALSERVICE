@@ -34,7 +34,10 @@ class MiniAppHiddenTkTests(unittest.TestCase):
 
     def test_new_tab_is_to_the_right_of_promotions_and_scrollbars_are_independent(self):
         tabs = self.frame.catalog_pane.tabs()
-        self.assertEqual([self.frame.catalog_pane.tab(t, "text") for t in tabs][2:4], ["促销活动", "小程序装修"])
+        labels = [self.frame.catalog_pane.tab(tab, "text") for tab in tabs]
+        self.assertEqual(labels[1], "\u53e3\u5473\u7ba1\u7406")
+        promotions_index = labels.index("\u4fc3\u9500\u6d3b\u52a8")
+        self.assertEqual(labels[promotions_index + 1], "\u5c0f\u7a0b\u5e8f\u88c5\u4fee")
         self.assertNotEqual(self.frame.miniapp_pay_tree.cget("yscrollcommand"), self.frame.miniapp_release_tree.cget("yscrollcommand"))
         self.assertNotEqual(self.frame.miniapp_pay_tree.cget("yscrollcommand"), self.frame.promotion_tree.cget("yscrollcommand"))
 

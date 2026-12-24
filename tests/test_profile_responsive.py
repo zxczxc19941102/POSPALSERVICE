@@ -144,6 +144,26 @@ class ResponsiveProfileTests(unittest.TestCase):
             self.assertGreater(self.frame.profile_view.canvas.yview()[0],0)
             form.cancel()
 
+    def test_address_candidates_can_expand_and_shrink_without_resizing_window(self):
+        with patch.object(self.app.async_runner, 'submit'):
+            self.frame._open_profile_editor('contact_address')
+            form = self.frame._binding_form
+            self.settle()
+            initial_size = (self.app.winfo_width(), self.app.winfo_height())
+            self.assertEqual(form.tree.cget('height'), 3)
+            self.assertEqual(form.candidates_toggle.cget('text'), '展开候选')
+
+            form.toggle_candidates()
+            self.settle()
+            self.assertEqual(form.tree.cget('height'), 8)
+            self.assertEqual(form.candidates_toggle.cget('text'), '收起候选')
+            self.assertEqual((self.app.winfo_width(), self.app.winfo_height()), initial_size)
+
+            form.toggle_candidates()
+            self.assertEqual(form.tree.cget('height'), 3)
+            self.assertEqual(form.candidates_toggle.cget('text'), '展开候选')
+            form.cancel()
+
     def test_address_slow_read_can_cancel_without_blocking_or_late_callback(self):
         started=threading.Event()
         release=threading.Event()
@@ -172,7 +192,27 @@ class ResponsiveProfileTests(unittest.TestCase):
             self.assertTrue(finished.wait(1))
             self.settle()
             self.assertIsNone(self.frame._binding_form)
-            self.assertNotIn('迟到',self.frame.profile_vars['contact_address'].get())
+            self.assertEqual(self.frame.profile_vars['contact_address'].get(), '-')
+
+    def test_address_successful_save_closes_editor_and_refreshes_profile(self):
+        pending = []
+        with patch.object(self.app.async_runner, 'submit', side_effect=lambda *args: pending.append(args)), \
+                patch('address_native_ui.messagebox.askyesno', return_value=True):
+            self.frame._open_profile_editor('contact_address')
+            form = self.frame._binding_form
+            pending.clear()
+            form.busy = False
+            form.flow.ready = True
+            form.flow.uid = '10'
+            form._loaded({'province': 'Test', 'city': 'Test', 'detail': 'Original',
+                          'latitude': 31, 'longitude': 121, 'regions': {'Test': ['Test']}})
+            form.save()
+            self.assertEqual(len(pending), 1)
+            _, done, _ = pending.pop()
+            done({'info': {'contact_address': 'Saved address'}, 'message': 'success'})
+            self.assertIsNone(self.frame._binding_form)
+            self.assertEqual(self.frame.profile_vars['contact_address'].get(), 'Saved address')
+            self.assertFalse(form.frame.winfo_exists())
 
     def test_address_slow_save_is_single_flight_and_switch_discards_result(self):
         pending=[]
@@ -190,7 +230,7 @@ class ResponsiveProfileTests(unittest.TestCase):
             _,done,_=pending.pop()
             self.frame.info={'username':'different-offline-account'}
             done({'info':{'contact_address':'迟到'},'message':'success'})
-            self.assertNotEqual(self.frame.profile_vars['contact_address'].get(),'迟到')
+            self.assertEqual(self.frame.profile_vars['contact_address'].get(), '-')
             form.cancel()
 
     def test_address_edit_invalidates_old_location_and_cannot_save_guess(self):
