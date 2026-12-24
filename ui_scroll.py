@@ -75,3 +75,39 @@ def install_mousewheel_support(root: tk.Misc) -> None:
     root.bind_all("<MouseWheel>", route_wheel, add="+")
     root.bind_all("<Button-4>", route_wheel, add="+")
     root.bind_all("<Button-5>", route_wheel, add="+")
+
+
+class ScrollViewport(tk.Frame):
+    """Keep geometry local: oversized content scrolls instead of resizing ancestors."""
+
+    def __init__(self, master: tk.Misc, *, height: int = 1, stretch: bool = True, min_content_height: int = 0) -> None:
+        from tkinter import ttk
+        super().__init__(master, borderwidth=0, highlightthickness=0, height=height)
+        self.rowconfigure(0, weight=1)
+        self.columnconfigure(0, weight=1)
+        self.canvas = tk.Canvas(self, height=height, highlightthickness=0, borderwidth=0)
+        self.canvas.grid(row=0, column=0, sticky="nsew")
+        self.bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview)
+        self.bar.grid(row=0, column=1, sticky="ns")
+        self.canvas.configure(yscrollcommand=self.bar.set)
+        self.body = ttk.Frame(self.canvas)
+        self.item = self.canvas.create_window(0, 0, window=self.body, anchor="nw")
+        self.min_content_height = min_content_height
+        self.stretch = stretch
+        self._last_layout = None
+        self.canvas.bind("<Configure>", self._layout)
+        self.body.bind("<Configure>", self._content_changed)
+
+    def _content_changed(self, _event: object = None) -> None:
+        self._layout()
+
+    def _layout(self, _event: object = None) -> None:
+        width, height = self.canvas.winfo_width(), self.canvas.winfo_height()
+        wanted = self.min_content_height or self.body.winfo_reqheight()
+        layout = (max(1, width), max(height, wanted))
+        if layout != self._last_layout:
+            self._last_layout = layout
+            self.canvas.itemconfigure(self.item, width=layout[0], height=layout[1] if self.stretch else 0)
+            self.canvas.configure(scrollregion=(0, 0, *layout))
+        if wanted <= height and self.canvas.yview()[0] > 0:
+            self.canvas.yview_moveto(0)

@@ -321,11 +321,12 @@ class EscapeAndLayoutTests(unittest.TestCase):
             self.frame._open_profile_editor('bound_mobile')
             self.frame._open_profile_editor('bound_mobile')
             self.assertEqual(len(pending), 1)
-            self.assertEqual(factory.call_count, 1)
+            factory.assert_not_called()
             self.assertEqual(self.frame._profile_windows, [])
-            # Native WebView owns ESC; stop uses the same cancellation primitive.
+            form = self.frame._binding_form
             self.frame._stop_all_operations()
-            worker.cancel.assert_called_once()
+            self.assertTrue(form.closed)
+            worker.cancel.assert_not_called()
             self.assertIsNone(self.frame._profile_browser)
             self.assertFalse(self.frame._busy)
             pending[0][1]('旧验证码成功')

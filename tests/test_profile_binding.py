@@ -184,192 +184,256 @@ class NativeBindingUiTests(unittest.TestCase):
         except Exception as exc: bad(exc)
         else: good(result)
 
-    def test_contact_address_opens_direct_account_page_without_local_editor(self):
-        self.client.account_origin = ORIGIN
-        self.client.UA = 'offline-test-agent'
-        self.client.session = Mock(cookies=[])
-        with patch('backend_ui.session_cookies', return_value=[{'name':'sid','value':'synthetic',
-                    'domain':'beta64.pospal.cn','path':'/','http_only':True,'secure':True}]) as cookies:
-            self.frame._open_profile_editor('contact_address')
+    def test_contact_address_opens_inline_without_webview_or_main_thread_io(self):
+        self.frame._open_profile_editor('contact_address')
         self.assertEqual(len(self.pending), 1)
-        self.assertEqual(self.factory.call_count, 1)
+        self.factory.assert_not_called()
         self.assertEqual(self.frame._profile_windows, [])
         self.client._request.assert_not_called()
-        work, _good, _failed = self.pending[0]
-        self.worker.run.return_value = '\u540e\u53f0\u8d44\u6599\u7a97\u53e3\u5df2\u5173\u95ed'
-        result = work()
-        self.assertEqual(self.worker.run.call_args.args[0]['mode'], 'profile')
-        self.assertEqual(self.worker.run.call_args.args[0]['path'], '/Setting/Info?defaultAction=openAddress')
-        self.assertEqual(self.worker.run.call_args.args[0]['origin'], ORIGIN)
-        self.assertTrue(cookies.called)
-        self.client.get_basic_profile.assert_called_once_with()
-        self.assertEqual(result['info'], self.client.get_basic_profile.return_value)
+        self.assertEqual(self.frame._binding_form.__class__.__name__, 'NativeAddressForm')
+        self.frame._binding_form.cancel()
+
+    def load_native(self, field='bound_mobile'):
+        self.frame._open_profile_editor(field)
+        form = self.frame._binding_form
+        form.flow.ready = True
+        form.flow.requires_old = field == 'bound_email'
+        self.pending[-1][1]({'requires_old': form.flow.requires_old, 'original': ''})
+        return form
 
     def test_binding_click_queues_immediately_and_does_not_make_http_probe(self):
-        self.client.account_origin = ORIGIN
-        self.client.UA = 'offline-test-agent'
-        self.client.session = Mock(cookies=[])
-        with patch('backend_ui.binding_snapshot', return_value={'origin':ORIGIN,'mode':'binding',
-                    'edit_type':'email','cookies':[],'user_agent':'offline-test-agent'}) as snapshot:
-            self.frame._open_profile_editor('bound_email')
+        self.frame._open_profile_editor('bound_email')
         self.assertEqual(len(self.pending), 1)
-        snapshot.assert_called_once_with(self.client, 'bound_email')
         self.client._request.assert_not_called()
-        self.assertIsNotNone(self.frame._profile_browser)
+        self.factory.assert_not_called()
+        self.assertIsNone(self.frame._profile_browser)
         self.assertEqual(self.frame._profile_windows, [])
+        self.assertTrue(self.frame._binding_form.frame.winfo_exists())
 
     def test_direct_open_does_not_synchronously_drain_pending_ui_layout(self):
-        with patch.object(self.frame, "update_idletasks") as flush:
-            self.frame._open_profile_editor("bound_email")
+        with patch.object(self.frame, 'update_idletasks') as flush:
+            self.frame._open_profile_editor('bound_email')
             flush.assert_not_called()
         self.assertEqual(len(self.pending), 1)
 
-    def test_slow_webview_startup_keeps_tk_heartbeat_responsive(self):
+    def test_slow_native_load_keeps_tk_heartbeat_responsive(self):
         self.app.async_runner.submit = self.real_submit
         started = threading.Event()
-        self.worker.run.side_effect = lambda _context: (started.set(), time.sleep(0.35), "?????????")[-1]
+        def slow(_flow):
+            started.set()
+            time.sleep(0.35)
+            return {'requires_old': False, 'original': ''}
         heartbeat = []
         self.app.after(25, lambda: heartbeat.append(time.monotonic()))
-        clicked = time.monotonic()
-        self.frame._open_profile_editor('bound_email')
-        self.assertLess(time.monotonic() - clicked, 0.12)
-        deadline = time.monotonic() + 2.0
-        while time.monotonic() < deadline and self.frame._profile_token is not None:
-            self.app.update()
-            time.sleep(0.005)
+        with patch('binding_native_ui.NativeBinding.load', slow):
+            clicked = time.monotonic()
+            self.frame._open_profile_editor('bound_email')
+            self.assertLess(time.monotonic() - clicked, 0.12)
+            deadline = time.monotonic() + 2.0
+            while time.monotonic() < deadline and self.frame._profile_token is not None:
+                self.app.update()
+                time.sleep(0.005)
         self.assertTrue(started.is_set())
         self.assertGreaterEqual(len(heartbeat), 1)
         self.assertIsNone(self.frame._profile_token)
-        self.assertEqual(threading.current_thread(), threading.main_thread())
         self.client._request.assert_not_called()
 
-    def test_cancel_while_webview_starting_suppresses_late_profile_refresh(self):
-        self.app.async_runner.submit = self.real_submit
-        started, release = threading.Event(), threading.Event()
-        def delayed_start(_context):
-            started.set()
-            release.wait(2)
-            return "?????????"
-        self.worker.run.side_effect = delayed_start
+    def test_cancel_while_loading_suppresses_late_profile_refresh(self):
         self.frame._open_profile_editor('bound_mobile')
-        deadline = time.monotonic() + 1.0
-        while not started.is_set() and time.monotonic() < deadline:
-            self.app.update()
-            time.sleep(0.005)
-        self.assertTrue(started.is_set())
+        callback = self.pending[-1][1]
+        form = self.frame._binding_form
         self.frame._stop_all_operations()
-        release.set()
-        deadline = time.monotonic() + 1.0
-        while self.frame._profile_token is not None and time.monotonic() < deadline:
-            self.app.update()
-            time.sleep(0.005)
-        self.app.update()
+        callback({'info': {'bound_mobile': 'STALE'}})
+        self.assertTrue(form.closed)
         self.client.get_basic_profile.assert_not_called()
         self.assertIsNone(self.frame._profile_token)
 
-    def test_phone_and_email_both_open_native_wizard_without_duplicate_local_form(self):
+    def test_phone_and_email_both_use_inline_native_controls(self):
         for field in ('bound_email', 'bound_mobile'):
-            self.worker.run.return_value = '绑定窗口已关闭'
-            self.frame._open_profile_editor(field)
+            form = self.load_native(field)
             self.assertEqual(self.frame._profile_windows, [])
-            self.assertTrue(self.frame._busy)
-            self.complete()
-            self.context_patch.assert_called_with(self.client, field)
+            self.assertIs(form.frame.master, self.frame.profile_body)
             self.assertFalse(self.frame._busy)
-            self.assertIsNone(self.frame._profile_browser)
-            self.assertEqual(self.client.get_basic_profile.call_count,
-                             1 if field == 'bound_email' else 2)
-            self.client.get_info.assert_not_called()
-            self.assertIn('基本资料已刷新', self.frame.status_var.get())
+            self.factory.assert_not_called()
+            form.cancel()
+            self.assertIsNone(self.frame._binding_form)
 
-    def test_real_saved_marker_triggers_readback_not_local_assumed_values(self):
-        self.worker.run.return_value = BINDING_SAVED
-        self.client.get_basic_profile.return_value = {'bound_mobile': 'SERVER_VALUE'}
+    def enter_save(self):
+        form = self.load_native()
+        form.phase = 2
+        form._render()
+        form.value.set('13800000000')
+        form.code.set('synthetic-code')
+        return form
+
+    def test_real_saved_response_updates_only_basic_profile(self):
+        form = self.enter_save()
+        form.flow.save = Mock(return_value={'info': {'bound_mobile': 'SERVER_VALUE'}, 'message': '修改成功'})
         with patch.object(self.frame, 'refresh') as refresh:
-            self.frame._open_profile_editor('bound_mobile'); self.complete()
+            form.advance()
+            self.complete()
         refresh.assert_not_called()
+        self.assertEqual(form.phase, 3)
         self.assertEqual(self.frame.profile_vars['bound_mobile'].get(), 'SERVER_VALUE')
-        self.assertEqual(self.frame.info['bound_mobile'], 'SERVER_VALUE')
-        self.client.get_basic_profile.assert_called_once_with()
+        form.flow.save.assert_called_once_with('13800000000', 'synthetic-code')
         self.client.get_info.assert_not_called()
-        self.assertIn('后台已确认', self.frame.status_var.get())
 
-    def test_save_readback_failure_is_not_retried_and_never_reports_success(self):
-        self.worker.run.return_value = BINDING_SAVED
-        self.client.get_basic_profile.side_effect = RuntimeError('PRIVATE')
-        self.frame._open_profile_editor('bound_email'); self.complete()
-        self.assertIn('后台已接受', self.frame.status_var.get())
-        self.assertNotIn('PRIVATE', self.frame.status_var.get())
-        self.worker.run.assert_called_once()
-        self.client.get_basic_profile.assert_called_once_with()
+    def test_save_readback_failure_is_not_retried(self):
+        form = self.enter_save()
+        form.flow.save = Mock(return_value={'info': None, 'message': '后台已确认，读取失败，请刷新核对'})
+        form.advance()
+        self.complete()
+        form.advance()
+        form.flow.save.assert_called_once()
+        self.assertIn('刷新核对', form.status.get())
 
     def test_only_basic_fields_change_and_other_modules_remain_untouched(self):
-        self.worker.run.return_value = '绑定窗口已关闭'
-        self.frame.info.update({'account_address': 'ORIGINAL_URL', 'services': [('service', '已开通')],
-                                'trial_available': True, 'current_industry': 'ORIGINAL_INDUSTRY'})
+        self.frame.info.update({'account_address': 'ORIGINAL_URL', 'services': [('x', '不确定')], 'trial_available': True})
         before = dict(self.frame.info)
-        products = self.frame._products
-        members = self.frame._customers
-        services = self.frame.tree.get_children()
-        address = self.frame.number_var.get()
-        self.client.get_basic_profile.return_value = {
-            key: 'NEW_' + key for key in self.frame.profile_vars}
-        self.client.get_basic_profile.return_value.update(username='WRONG', services=[],
-                                                         trial_available=False)
-        with patch.object(self.frame, 'refresh') as full_refresh:
-            self.frame._open_profile_editor('bound_email')
-            self.complete()
-        full_refresh.assert_not_called()
-        for key, var in self.frame.profile_vars.items():
-            self.assertEqual(var.get(), 'NEW_' + key)
-        for key, value in before.items():
-            self.assertEqual(self.frame.info[key], value)
+        products, members = self.frame._products, self.frame._customers
+        form = self.enter_save()
+        form.flow.save = Mock(return_value={'info': {'bound_mobile': 'SERVER', 'username': 'WRONG', 'services': []}, 'message': '修改成功'})
+        form.advance()
+        self.complete()
+        self.assertEqual(self.frame.info['username'], before['username'])
+        self.assertEqual(self.frame.info['services'], before['services'])
         self.assertIs(self.frame._products, products)
         self.assertIs(self.frame._customers, members)
-        self.assertEqual(self.frame.tree.get_children(), services)
-        self.assertEqual(self.frame.number_var.get(), address)
-        self.client.get_basic_profile.assert_called_once_with()
 
-    def test_closed_window_read_failure_keeps_previous_values_without_private_errors(self):
-        self.worker.run.return_value = '绑定窗口已关闭'
-        self.client.get_basic_profile.side_effect = RuntimeError('PRIVATE_COOKIE')
-        self.frame.profile_vars['bound_email'].set('OLD_EMAIL')
-        self.frame.info['bound_email'] = 'OLD_EMAIL'
+    def test_cancel_erases_secrets_and_restores_profile_controls(self):
+        form = self.load_native()
+        form.password.set('PRIVATE_PASSWORD')
+        form.code.set('PRIVATE_CODE')
+        children = list(form.hidden)
+        form.cancel()
+        self.assertEqual(form.password.get(), '')
+        self.assertEqual(form.code.get(), '')
+        self.assertTrue(all(child.grid_info() for child in children))
+
+    def test_uncertain_binding_is_not_replayed(self):
+        from binding_native import BindingError
+        form = self.enter_save()
+        def uncertain(*_):
+            form.flow.uncertain = True
+            raise BindingError('结果不确定，请刷新核对', uncertain=True)
+        form.flow.save = Mock(side_effect=uncertain)
+        form.advance()
+        self.complete()
+        form.advance()
+        form.flow.save.assert_called_once()
+        self.assertIn('不确定', form.status.get())
+        self.assertEqual(str(form.next['state']), 'disabled')
+
+    def test_stop_before_work_suppresses_follow_up_request(self):
+        form = self.enter_save()
+        form.advance()
+        work, good, bad = self.pending[-1]
+        self.frame._stop_all_operations()
+        try:
+            result = work()
+        except Exception as exc:
+            bad(exc)
+        else:
+            good(result)
+        self.client._request.assert_not_called()
+        self.assertTrue(form.closed)
+
+    def test_account_change_suppresses_callback(self):
+        form = self.load_native()
+        form.submit(lambda: 'stale', lambda _: self.frame.profile_vars['bound_email'].set('STALE'))
+        good = self.pending[-1][1]
+        self.frame.info['username'] = 'other'
+        good('stale')
+        self.assertNotEqual(self.frame.profile_vars['bound_email'].get(), 'STALE')
+
+    def test_account_switch_before_queued_request_prevents_network(self):
+        form = self.load_native()
+        form.password.set('synthetic')
+        form.advance()
+        work, _good, _bad = self.pending[-1]
+        self.frame.info['username'] = 'changed'
+        from binding_native import BindingError
+        with self.assertRaises(BindingError):
+            work()
+        self.client._request.assert_not_called()
+
+    def test_send_is_single_flight_and_counts_down_without_network_polling(self):
+        form = self.load_native('bound_email')
+        form.flow.send_email = Mock(return_value='验证码已发送至邮箱')
+        before = len(self.pending)
+        form.send_code(old=True)
+        form.send_code(old=True)
+        self.assertEqual(len(self.pending), before + 1)
+        self.complete()
+        form.send_code(old=True)
+        form.flow.send_email.assert_called_once_with('', old=True)
+        self.assertIn('秒后重发', str(form.send['text']))
+        self.assertEqual(str(form.send['state']), 'disabled')
+
+    def test_uncertain_send_disables_replay_and_does_not_advance(self):
+        from binding_native import BindingError
+        form = self.load_native('bound_email')
+        form.flow.send_email = Mock(side_effect=BindingError('发送结果不确定', uncertain=True))
+        form.send_code(old=True)
+        self.complete()
+        form.send_code(old=True)
+        form.flow.send_email.assert_called_once()
+        self.assertEqual(form.phase, 1)
+        self.assertEqual(str(form.send['state']), 'disabled')
+
+    def test_authorize_failure_preserves_step_one_and_controls(self):
+        from binding_native import BindingError
+        form = self.load_native('bound_email')
+        form.password.set('synthetic')
+        form.old_code.set('old-code')
+        form.flow.authorize = Mock(side_effect=BindingError('验证码错误'))
+        form.advance()
+        self.complete()
+        self.assertEqual(form.phase, 1)
+        self.assertIn('验证码错误', form.status.get())
+        self.assertEqual(str(form.next['state']), 'normal')
+
+    def test_reopen_after_cancel_queues_a_new_read(self):
+        first = self.load_native()
+        first.cancel()
+        count = len(self.pending)
         self.frame._open_profile_editor('bound_email')
-        self.complete()
-        self.assertEqual(self.frame.profile_vars['bound_email'].get(), 'OLD_EMAIL')
-        self.assertEqual(self.frame.info['bound_email'], 'OLD_EMAIL')
-        self.assertIn('刷新失败', self.frame.status_var.get())
-        self.assertNotIn('PRIVATE', self.frame.status_var.get())
-        self.assertFalse(self.frame._busy)
-        self.client.get_basic_profile.assert_called_once_with()
+        self.assertEqual(len(self.pending), count + 1)
+        self.assertIsNot(self.frame._binding_form, first)
 
-    def test_uncertain_binding_still_reads_actual_basic_data_without_replaying_save(self):
-        self.worker.run.side_effect = ValueError('PRIVATE_TOKEN')
-        self.frame._open_profile_editor('bound_mobile')
-        self.complete()
-        self.worker.run.assert_called_once()
-        self.client.get_basic_profile.assert_called_once_with()
-        self.assertEqual(self.frame.profile_vars['bound_mobile'].get(), 'SERVER_VALUE')
-        self.assertIn('未能确认', self.frame.status_var.get())
-        self.assertNotIn('PRIVATE', self.frame.status_var.get())
+    def test_slow_save_heartbeat_and_cancel_remain_responsive(self):
+        form = self.enter_save()
+        self.app.async_runner.submit = self.real_submit
+        started = threading.Event()
+        def slow(*_):
+            started.set()
+            time.sleep(0.4)
+            return {'info': {'bound_mobile': 'STALE'}, 'message': 'saved'}
+        form.flow.save = slow
+        heartbeat = []
+        self.app.after(25, lambda: heartbeat.append(time.monotonic()))
+        clicked = time.monotonic()
+        form.advance()
+        self.assertLess(time.monotonic() - clicked, 0.12)
+        deadline = time.monotonic() + 1.0
+        while time.monotonic() < deadline and not heartbeat:
+            self.app.update()
+            time.sleep(0.005)
+        self.assertTrue(started.is_set())
+        self.assertTrue(heartbeat)
+        cancelled = time.monotonic()
+        form.cancel()
+        self.assertLess(time.monotonic() - cancelled, 0.12)
+        deadline = time.monotonic() + 0.6
+        while time.monotonic() < deadline:
+            self.app.update()
+            time.sleep(0.005)
+        self.assertNotEqual(self.frame.profile_vars['bound_mobile'].get(), 'STALE')
 
-    def test_stop_before_readback_suppresses_follow_up_request(self):
-        self.worker.run.side_effect = lambda _: self.frame._stop_all_operations()
-        self.frame._open_profile_editor('bound_mobile')
-        self.complete()
-        self.client.get_basic_profile.assert_not_called()
-        self.assertFalse(self.frame._busy)
-
-    def test_account_change_before_readback_suppresses_request(self):
-        self.worker.run.side_effect = lambda _: self.frame.info.update(username='other')
-        self.frame._open_profile_editor('bound_mobile')
-        self.complete()
-        self.client.get_basic_profile.assert_not_called()
-
-    def test_result_from_old_readback_after_stop_does_not_touch_basic_data(self):
-        self.worker.run.return_value = BINDING_SAVED
-        self.frame._open_profile_editor('bound_mobile')
+    def test_result_from_old_save_after_stop_does_not_touch_basic_data(self):
+        form = self.enter_save()
+        form.flow.save = Mock(return_value={'info': {'bound_mobile': 'STALE'}, 'message': 'saved'})
+        form.advance()
         work, good, _ = self.pending[-1]
         result = work()
         self.frame._stop_all_operations()
@@ -385,11 +449,10 @@ class NativeBindingUiTests(unittest.TestCase):
         self.frame._open_profile_editor('bound_mobile')
         self.frame._open_profile_editor('bound_email')
         self.assertEqual(len(self.pending), 1)
-        self.assertEqual(self.factory.call_count, 1)
+        self.factory.assert_not_called()
         self.frame.info = {'username': 'changed'}
-        with patch.object(self.frame, 'refresh') as refresh:
-            self.pending[0][1]({'info': {'bound_email':'stale'}, 'message':'stale'})
-        refresh.assert_not_called()
+        self.pending[0][1]({'info': {'bound_email': 'stale'}, 'message': 'stale'})
+        self.assertNotEqual(self.frame.profile_vars['bound_email'].get(), 'stale')
 
 
 if __name__ == '__main__':

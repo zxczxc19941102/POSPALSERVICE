@@ -209,6 +209,9 @@ class BackendPanelMixin(CashierPermissionsMixin):
 
     def _cancel_mobile_verification(self) -> None:
         """Close the active backend child window on stop/logout/account switch."""
+        form = getattr(self, "_binding_form", None)
+        if form is not None:
+            form.cancel()
         prepared = getattr(self, "_profile_preloaded", None)
         self._profile_preloaded = None
         if prepared is not None:
@@ -226,25 +229,14 @@ class BackendPanelMixin(CashierPermissionsMixin):
                 var.set(str(info[key] or "未读取"))
 
     def _open_binding_editor(self, field: str) -> None:
-        """Open the real account binding page immediately in an authenticated WebView."""
-        if (self._profile_browser is not None or self._profile_windows or self._profile_token is not None
+        """Show native inline controls immediately; never open a binding web page."""
+        if (getattr(self, "_binding_form", None) is not None or self._profile_browser is not None
+                or self._profile_windows or self._profile_token is not None
                 or self._busy or self._refresh_token is not None or self._trial_token is not None):
-            self._set_status("请先完成或关闭当前编辑、刷新或验证窗口", error=True)
+            self._set_status("请先完成或取消当前编辑、刷新或验证", error=True)
             return
-        account, client = self._account_key(), self.app.get_client()
-        # Use settled geometry; draining all pending layout work here stalls clicks.
-        root = self.winfo_toplevel()
-        bounds = self._profile_browser_bounds(root, 780, 660)
-        try:
-            # This only copies the current authenticated origin/cookies; no sync HTTP call.
-            context = binding_snapshot(client, field)
-            context["path"] = "/Setting/Info?editType=" + context["edit_type"]
-            context["native_direct"] = True
-        except Exception:
-            self._set_status("当前登录会话无法确认，请重新登录", error=True)
-            return
-        self._start_profile_browser(self._take_profile_browser(context, bounds, root.winfo_id()), context,
-                                    account, client, field)
+        from binding_native_ui import NativeBindingForm
+        self._binding_form = NativeBindingForm(self, field, self.app.get_client())
 
     def _open_profile_direct(self, field: str) -> None:
         """Open the account's official Settings/Info page, not a local fake editor."""
@@ -369,6 +361,9 @@ class BackendPanelMixin(CashierPermissionsMixin):
         if not self._logged_in:
             self._set_status("请先登录", error=True)
             return
+        if getattr(self, "_binding_form", None) is not None:
+            self._set_status("请先完成或取消当前绑定编辑", error=True)
+            return
         if field in {"bound_mobile", "bound_email"}:
             self._open_binding_editor(field)
             return
@@ -376,7 +371,12 @@ class BackendPanelMixin(CashierPermissionsMixin):
             self._enter_edit()
             return
         if field == "contact_address":
-            self._open_profile_direct(field)
+            if (self._profile_browser is not None or self._profile_windows or self._profile_token is not None
+                    or self._busy or self._refresh_token is not None or self._trial_token is not None):
+                self._set_status("请先完成或取消当前操作", error=True)
+                return
+            from address_native_ui import NativeAddressForm
+            self._binding_form = NativeAddressForm(self, self.app.get_client())
             return
         if self._profile_windows or self._profile_browser is not None:
             self._set_status("请先完成或关闭当前资料编辑窗口", error=True)

@@ -28,7 +28,7 @@ import threading
 import time
 import tkinter as tk
 from ui_themes import PALETTES, ThemeManager
-from ui_scroll import install_mousewheel_support
+from ui_scroll import install_mousewheel_support, ScrollViewport
 from html.parser import HTMLParser
 from tkinter import messagebox, ttk
 from tkinter import font as tkfont
@@ -2093,7 +2093,7 @@ class LoginBar(ttk.Frame):
 
 class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniAppPanelMixin, ttk.Frame):
     def __init__(self, app):
-        super().__init__(app)
+        super().__init__(getattr(app, "content_view", None).body if getattr(app, "content_view", None) else app)
         self.app = app
         self.info = {}
         self._busy = False
@@ -2209,6 +2209,12 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         services.columnconfigure(0, weight=1)
         self.profile_frame = profile = ttk.LabelFrame(details, text="基本资料", padding=(10, 6))
         profile.grid(row=0, column=1, sticky="nsew")
+        # A fixed viewport prevents binding steps/long addresses from pushing other modules.
+        profile.configure(height=248)
+        profile.grid_propagate(False)
+        self.profile_view = ScrollViewport(profile, height=216, stretch=False)
+        self.profile_view.place(x=0, y=0, relwidth=1, relheight=1)
+        self.profile_body = profile = self.profile_view.body
         profile.columnconfigure(1, weight=1)
         self.profile_vars = {}
         self.profile_labels = {}
@@ -3822,6 +3828,8 @@ class App(tk.Tk):
         install_mousewheel_support(self)
 
         # 启动即进入主界面：登录区在右上角，未登录则功能锁定
+        self.content_view = ScrollViewport(self, min_content_height=self.minsize()[1])
+        self.content_view.pack(fill="both", expand=True)
         self.main_frame = MainFrame(self)
         self.main_frame.pack(fill="both", expand=True)
         self.theme_manager.apply(self.theme_manager.current)

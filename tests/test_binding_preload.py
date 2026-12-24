@@ -129,46 +129,32 @@ class PreloadUiTests(unittest.TestCase):
             self.app.after_cancel(job)
         self.app._on_close()
 
-    def test_mobile_and_email_open_direct_backend_child_without_preload_or_local_popup(self):
-        for field in ('bound_mobile','bound_email'):
+    def test_mobile_and_email_open_inline_without_preload_or_web_popup(self):
+        for field in ('bound_mobile', 'bound_email'):
             self.frame._open_profile_editor(field)
-            self.assertEqual(self.frame._profile_windows,[])
-            self.assertTrue(self.frame._busy)
-            self.assertEqual(self.snapshot.call_args.args,(self.client,field))
-            self.assertEqual(self.factory.call_count,1 if field=='bound_mobile' else 2)
+            self.assertEqual(self.frame._profile_windows, [])
+            self.assertIsNotNone(self.frame._binding_form)
+            self.assertFalse(self.frame._busy)
             self.client._request.assert_not_called()
-            self.factory.return_value.run.return_value='\u540e\u53f0\u7ed1\u5b9a\u9875\u9762\u5df2\u5173\u95ed'
-            work,good,_bad=self.pending[-1]
-            result=work()
-            good(result)
-            self.assertEqual(result['info']['bound_mobile'],'SERVER')
-            self.assertEqual(self.factory.return_value.run.call_args.args[0]['mode'],'binding')
+            self.snapshot.assert_not_called()
+            self.factory.assert_not_called()
+            self.frame._binding_form.cancel()
             self.pending.clear()
-            self.frame._profile_token=None
-            self.frame._busy=False
 
-    def test_contact_address_opens_the_original_settings_url_with_existing_session(self):
-        with patch('backend_ui.checked_origin',return_value=ORIGIN), \
-                patch('backend_ui.session_cookies',return_value=context()['cookies']):
-            self.frame._open_profile_editor('contact_address')
-        self.assertEqual(self.frame._profile_windows,[])
-        self.factory.return_value.run.return_value='\u540e\u53f0\u8d44\u6599\u7a97\u53e3\u5df2\u5173\u95ed'
-        work,good,_bad=self.pending[-1]
-        result=work()
-        browser_context=self.factory.return_value.run.call_args.args[0]
-        self.assertEqual(browser_context['mode'],'profile')
-        self.assertEqual(browser_context['path'],'/Setting/Info?defaultAction=openAddress')
-        self.assertEqual(browser_context['cookies'],context()['cookies'])
-        self.assertEqual(result['info']['bound_mobile'],'SERVER')
-        good(result)
+    def test_contact_address_opens_inline_without_preloading_webview(self):
+        self.frame._open_profile_editor('contact_address')
+        self.assertEqual(self.frame._profile_windows, [])
+        self.factory.assert_not_called()
         self.client._request.assert_not_called()
+        self.assertEqual(self.frame._binding_form.__class__.__name__, 'NativeAddressForm')
+        self.frame._binding_form.cancel()
 
     def test_close_stop_and_login_guard_do_not_spawn_extra_helpers_or_replay_actions(self):
         self.frame._open_profile_editor('bound_mobile')
-        worker=self.frame._profile_browser
-        self.assertIsNotNone(worker)
+        form=self.frame._binding_form
+        self.assertIsNotNone(form)
         self.frame._cancel_mobile_verification()
-        worker.cancel.assert_called_once()
+        self.assertTrue(form.closed)
         self.assertIsNone(self.frame._profile_browser)
         self.frame._logged_in=False
         count=self.factory.call_count
