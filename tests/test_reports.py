@@ -1,4 +1,4 @@
-﻿"""Offline contracts and hidden real-Tk regression tests for the report workbench."""
+"""Offline contracts and hidden real-Tk regression tests for the report workbench."""
 from __future__ import annotations
 
 from dataclasses import replace
@@ -9,6 +9,8 @@ from unittest import TestCase, main as run_tests
 from unittest.mock import Mock, patch
 
 import main
+from taste_batch import TasteGroup, TasteOption
+from taste_batch_ui import TasteBatchConfigDialog, TasteBatchDialog
 from reports import (CHANGE_TYPES, SPECS, Fragment, ReportError, ReportPage,
                      ReportQuery, ReportReader, ReportRow, parse_table, readable_summary)
 
@@ -95,8 +97,14 @@ class ReportServiceTests(TestCase):
             with self.subTest(kind=kind):
                 self.c._request.reset_mock()
                 self.c._request.side_effect = None
-                self.c._request.return_value = response({'successed': True, 'totalRecord': 2, 'summaryView': '<b>合计</b>', 'view': table(), 'mainTableView': table(), 'contentView': table()})
-                q = replace(self.query, barcode='0001', kind_value='allStockChange') if kind == 'stock_changes' else self.query
+                payload = ({"successed": True, "productTasteGroups": [
+                    {"uid": "taste-1", "packageName": "??", "productAttributes": [{"attributeName": "??"}]},
+                    {"uid": "taste-2", "packageName": "??", "productAttributes": []},
+                ]} if kind == "tastes" else
+                    {"successed": True, "totalRecord": 2, "view": table(),
+                     "mainTableView": table(), "contentView": table(), "summaryView": "<b>??</b>"})
+                self.c._request.return_value = response(payload)
+                q = replace(self.query, barcode="0001", kind_value="allStockChange") if kind == "stock_changes" else self.query
                 result = self.reader.query(kind, q, page_size=20)
                 self.assertEqual(len(result.rows), 2)
                 calls = self.c._request.call_args_list
@@ -104,6 +112,17 @@ class ReportServiceTests(TestCase):
                 self.assertEqual(calls[-1].args[:2], ('POST', self.c.account_origin + spec.content))
                 self.assertEqual(calls[-1].kwargs['headers']['Referer'], self.c.account_origin + spec.page)
                 self.assertTrue(all(call.args[1].split('.cn')[-1] in self.reader.ALLOWED for call in calls))
+
+    def test_taste_management_reads_only_dedicated_taste_groups(self) -> None:
+        self.c._request.return_value = response({"successed": True, "productTasteGroups": [
+            {"uid": "g1", "packageName": "\u751c\u5ea6", "productAttributes": [{"uid": "a1", "attributeName": "\u5c11\u7cd6"}]},
+            {"uid": "product-like", "productName": "\u5546\u54c1\u8d44\u6599", "barcode": "123"},
+        ]})
+        result = self.reader.query("tastes", self.query)
+        self.assertEqual([row.values[0] for row in result.rows], ["\u751c\u5ea6"])
+        self.assertEqual(result.rows[0].uid, "g1")
+        self.assertEqual(self.c._request.call_args.args[1],
+                         self.c.account_origin + "/Product/LoadStoreProductTasteGroups")
 
     def test_pagination_preserves_server_count_and_request_parameters(self) -> None:
         self.c._request.side_effect = [response({'successed': True, 'totalRecord': 74, 'summaryView': '<b>销售汇总</b>'}), response({'successed': True, 'contentView': table(20,20)})]
@@ -235,6 +254,147 @@ class ReportUiTests(TestCase):
         self.assertEqual(self.frame.product_tabs.tab(self.frame.taste_panel, "text"), "\u53e3\u5473\u7ba1\u7406")
         self.assertEqual(self.frame.taste_panel.grid_columnconfigure(0)['weight'], 1)
         self.assertEqual(self.frame.taste_panel.grid_rowconfigure(0)['weight'], 1)
+        self.assertEqual(self.frame._report_widgets['tastes']['batch_button'].cget('text'), "\u6279\u91cf\u5173\u8054\u5546\u54c1")
+    def test_taste_batch_search_debounces_and_queues_latest_keyword(self) -> None:
+        calls = []
+        dialog = TasteBatchDialog(self.frame, on_page=lambda keyword, page: calls.append((keyword, page)),
+                                  on_configure=lambda *_: None, on_close=lambda: None)
+        dialog.keyword.set("6974")
+        dialog._run_live_search()
+        self.assertEqual(calls, [("6974", 1)])
+        dialog.set_loading(True)
+        dialog.keyword.set("697481")
+        dialog._run_live_search()
+        self.assertEqual(dialog._queued_search, ("697481", 1))
+        dialog.set_page((), 0, 1, 50)
+        self.assertEqual(calls[-1], ("697481", 1))
+        dialog.close()
+
+    def test_taste_batch_page_toggle_label_tracks_select_and_clear(self) -> None:
+        from taste_batch import BatchProduct
+        dialog = TasteBatchDialog(self.frame, on_page=lambda *_: None,
+                                  on_configure=lambda *_: None, on_close=lambda: None)
+        dialog.set_page((BatchProduct("p1", "??1", "1", "??", "0"),
+                         BatchProduct("p2", "??2", "2", "??", "0")), 2, 1, 50)
+        self.assertEqual(dialog.select_page_btn.cget("text"), "????")
+        dialog.select_page()
+        self.assertEqual(dialog.select_page_btn.cget("text"), "????")
+        dialog.select_page()
+        self.assertEqual(dialog.select_page_btn.cget("text"), "????")
+        dialog.close()
+
+    def test_taste_batch_product_selection_is_retained_across_pages(self) -> None:
+        dialog=TasteBatchDialog(self.frame, on_page=lambda *_: None,
+                                on_configure=lambda _uids: None, on_close=lambda: None)
+        self.addCleanup(dialog.force_close)
+        from taste_batch import BatchProduct
+        first=BatchProduct("uid-1", "茶", "0001", "饮品", "5")
+        second=BatchProduct("uid-2", "水", "0002", "饮品", "6")
+        dialog.set_page((first,), 51, 1, 50)
+        dialog._checked.add("uid-1")
+        dialog.set_page((second,), 51, 2, 50)
+        self.assertEqual(dialog.selected_uids(), ["uid-1"])
+        self.assertEqual(dialog._total, 51)
+        self.assertEqual(str(dialog.next_btn["state"]), "disabled")
+
+    def test_taste_batch_loading_refresh_and_error_recovery(self) -> None:
+        on_page = Mock()
+        dialog = TasteBatchDialog(self.frame, on_page=on_page,
+                                  on_configure=Mock(), on_close=Mock())
+        self.addCleanup(dialog.force_close)
+        dialog.set_loading(True)
+        for widget in (dialog.query_btn, dialog.refresh_btn, dialog.prev_btn,
+                       dialog.next_btn, dialog.select_page_btn, dialog.clear_btn):
+            self.assertEqual(str(widget["state"]), "disabled")
+        dialog.query()
+        on_page.assert_not_called()
+        dialog.set_loading(False, "synthetic failure")
+        self.assertEqual(str(dialog.refresh_btn["state"]), "normal")
+        self.assertEqual(str(dialog.prev_btn["state"]), "disabled")
+        self.assertEqual(str(dialog.next_btn["state"]), "disabled")
+        dialog.refresh_btn.invoke()
+        on_page.assert_called_once_with("", 1)
+
+    def test_taste_batch_entry_deduplicates_reads_and_ignores_closed_result(self) -> None:
+        from taste_batch import BatchProduct, ProductPage
+        service = Mock()
+        service.load_scope.return_value = ("store-1", False)
+        service.load_taste_groups.return_value = (TasteGroup("g1", "甜度", (TasteOption("o1", "无糖"),)),)
+        service.load_product_page.return_value = ProductPage(
+            (BatchProduct("u1", "茶", "001", "饮品", "1"),), 1, 1, 50, "", "store-1", False)
+        with patch('reports_ui.TasteBatchService', return_value=service):
+            self.frame._open_taste_batch()
+        dialog = self.frame._taste_batch_dialog
+        token = self.frame._taste_batch_token
+        self.frame._taste_batch_load("", 1, token, self.frame._account_key())
+        self.assertEqual(len(self.pending), 1)
+        self.complete()
+        self.assertEqual(dialog.tree.get_children(), ("u1",))
+        dialog.refresh_btn.invoke()
+        work, good, _bad = self.pending[-1]
+        dialog.close()
+        service.client.abort.assert_called_once()
+        good(work())
+        self.assertIsNone(self.frame._taste_batch_dialog)
+
+    def test_taste_batch_config_save_is_single_flight(self) -> None:
+        on_save = Mock()
+        group = TasteGroup("g1", "甜度", (TasteOption("o1", "无糖"),))
+        window = TasteBatchConfigDialog(self.frame, (group,), 1, on_save, Mock())
+        self.addCleanup(window.force_close)
+        window._vars["g1"]["o1"].set(True)
+        window.save()
+        window.set_loading(True)
+        window.save()
+        window.close()
+        self.assertTrue(window.winfo_exists())
+        self.assertEqual(str(window.cancel_btn["state"]), "disabled")
+        on_save.assert_called_once()
+        with patch('taste_batch_ui.messagebox.showwarning'):
+            window.finish("结果不确定", success=False, uncertain=True)
+        self.assertEqual(str(window.save_btn["state"]), "disabled")
+        window.set_loading(False)
+        window.save()
+        self.assertEqual(str(window.save_btn["state"]), "disabled")
+        on_save.assert_called_once()
+        window.close()
+        self.assertFalse(window.winfo_exists())
+
+    def test_taste_batch_parent_close_preserves_uncertain_write(self) -> None:
+        service = Mock()
+        with patch('reports_ui.TasteBatchService', return_value=service):
+            self.frame._open_taste_batch()
+        self.frame._taste_batch_save_pending = True
+        self.frame._taste_batch_dialog.close()
+        self.assertTrue(self.frame._taste_batch_write_uncertain)
+        self.assertFalse(self.frame._taste_batch_save_pending)
+        service.client.abort.assert_called_once()
+
+    def test_taste_batch_config_follows_group_selection(self) -> None:
+        group=TasteGroup("g1", "\u751c\u5ea6", (TasteOption("o1", "\u65e0\u7cd6"), TasteOption("o2", "\u5c11\u7cd6")))
+        window=TasteBatchConfigDialog(self.frame, (group,), 2, lambda *_: None, lambda: None)
+        self.addCleanup(window.force_close)
+        window._vars["g1"]["o1"].set(True)
+        window._sync_group_var(group)
+        self.assertEqual(tuple(window._recommended_combo["g1"]["values"]), ("\u4e0d\u8bbe\u7f6e", "\u65e0\u7cd6"))
+        self.assertFalse(window._group_vars["g1"].get())
+        window._vars["g1"]["o2"].set(True)
+        window._sync_group_var(group)
+        self.assertTrue(window._group_vars["g1"].get())
+        self.assertEqual(tuple(window._recommended_combo["g1"]["values"]), ("\u4e0d\u8bbe\u7f6e", "\u65e0\u7cd6", "\u5c11\u7cd6"))
+        window.action.set("2")
+        self.app.update_idletasks()
+        self.assertEqual(str(window._recommended_combo["g1"]["state"]), "disabled")
+        window.action.set("1")
+        self.app.update_idletasks()
+        self.assertEqual(str(window._recommended_combo["g1"]["state"]), "readonly")
+
+    def test_taste_context_menu_exposes_native_edit_action(self) -> None:
+        menu = self.frame._report_widgets["tastes"]["menu"]
+        labels = [menu.entrycget(index, "label") for index in range(menu.index("end") + 1)]
+        self.assertIn("\u7f16\u8f91\u53e3\u5473", labels)
+
+    def test_report_navigation_layout_is_preserved(self) -> None:
         self.assertFalse(self.frame.report_nav.exists("tastes"))
         self.assertEqual(set(self.frame._report_widgets),set(SPECS))
         commands=[w['tree'].cget('yscrollcommand') for w in self.frame._report_widgets.values()]

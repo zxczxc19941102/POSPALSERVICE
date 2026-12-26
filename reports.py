@@ -36,7 +36,7 @@ SPECS = {
     "product_sales": ReportSpec("商品销售统计", "销售", "/ReportV2/ProductSale", "/ReportV2/LoadProductSaleByPage", "/ReportV2/LoadProductSaleSummary"),
     "sales_lines": ReportSpec("商品销售流水", "销售", "/Report/ProductSaleDetails", "/Report/LoadProductSaleDetailsByPage", "/Report/LoadProductSaleDetailsSummary"),
     "tickets": ReportSpec("销售单据", "销售", "/Report/Tickets", "/Report/LoadTicketsByPage", "/Report/LoadTicketSummary"),
-    "tastes": ReportSpec("口味管理", "商品", "/Product/Tastes", "/Product/LoadStoreTastes", dates=False, keyword=False),
+    "tastes": ReportSpec("\u53e3\u5473\u7ba1\u7406", "\u5546\u54c1", "/Product/Tastes", "/Product/LoadStoreProductTasteGroups", dates=False, keyword=False),
     "stock": ReportSpec("库存查询", "库存", "/Inventory/StockCount", "/Inventory/LoadStockCountByPage", "/Inventory/LoadStockCountSummary", dates=False),
     "stock_changes": ReportSpec("变动明细", "库存", "/Inventory/StockChangeHistory", "/Inventory/LoadStockChangeHistory"),
     "flows": ReportSpec("货流管理", "货流", "/StockFlow/StockFlowList", "/StockFlow/LoadStockFlowByPageForChainStoreSupply", "/StockFlow/LoadStockFlowSummaryForChainStoreSupply"),
@@ -396,7 +396,8 @@ class ReportReader:
     ALLOWED = frozenset(
         [s.content for s in SPECS.values()] + [s.summary for s in SPECS.values() if s.summary]
         + [v[0] for v in OPTION_ENDPOINTS.values()]
-        + ["/Product/LoadProductPackage", "/Product/LoadProductOptionList"]
+        + ["/Product/LoadProductPackage", "/Product/LoadProductOptionList",
+           "/Product/LoadStoreProductTasteGroups"]
     )
 
     def __init__(self, client: Any) -> None:
@@ -504,6 +505,30 @@ class ReportReader:
         params = self.criteria(kind, query)
         if progress:
             progress("正在查询%s，第 %d 页" % (spec.title, page))
+        if kind == "tastes":
+            # Read the dedicated taste-group contract so unrelated product rows cannot enter this tab.
+            data = self._post(spec.content, params, kind)
+            groups = data.get("productTasteGroups")
+            if not isinstance(groups, list):
+                raise ReportError("\u540e\u53f0\u672a\u8fd4\u56de\u6709\u6548\u53e3\u5473\u7ec4\u5217\u8868")
+            columns = ("\u53e3\u5473\u7ec4\u540d\u79f0", "\u53e3\u5473\u6570\u91cf", "\u6392\u5e8f\u503c", "\u53c2\u4e0e\u6298\u6263")
+            rows: list[ReportRow] = []
+            for group in groups:
+                if not isinstance(group, dict):
+                    continue
+                uid = str(group.get("uid") or group.get("packageUid") or "").strip()
+                name = str(group.get("packageName") or group.get("packageDisplayName") or "").strip()
+                if not uid or not name:
+                    continue
+                options = group.get("productAttributes")
+                if not isinstance(options, list):
+                    options = group.get("attributes") if isinstance(group.get("attributes"), list) else []
+                count = str(sum(isinstance(option, dict) for option in options))
+                raw_discount = str(group.get("enjoyDiscount", "")).strip()
+                discount = "\u662f" if raw_discount in {"1", "true", "True"} else "\u5426" if raw_discount in {"0", "false", "False"} else "-"
+                values = (name, count, str(group.get("sortValue") or "-"), discount)
+                rows.append(ReportRow(values, uid, [{"title": "\u53e3\u5473\u7ec4", "fields": list(zip(columns, values))}]))
+            return ReportPage(columns, rows, len(rows), "", page, page_size, True)
         summary_data = self._post(spec.summary, params, kind) if spec.summary else {}
         content_params = dict(params)
         if spec.summary:

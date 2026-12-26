@@ -184,7 +184,7 @@ class CatalogTableParser(HTMLParser):
             self._row = []
             self._row_attrs = {
                 key: str(attrs_dict.get(key) or "")
-                for key in ("data", "data-id", "data-uid", "data-spu")
+                for key in ("data", "data-id", "data-uid", "data-spu", "uid")
                 if attrs_dict.get(key) is not None
             }
         elif self._row is not None and tag.lower() in {"th", "td"}:
@@ -391,6 +391,8 @@ def parse_catalog_rows(content_view: str) -> list[dict[str, str]]:
             item["customer_id"] = attrs["data-id"]
         if attrs.get("data-uid"):
             item["product_uid"] = attrs["data-uid"]
+        elif attrs.get("uid"):
+            item["product_uid"] = attrs["uid"]
         if attrs.get("data-spu"):
             item["spu"] = attrs["data-spu"]
         if item:
@@ -3282,6 +3284,19 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
         """Clear and repopulate Treeview in short Tk event-loop slices."""
         self._cancel_catalog_render(kind)
         old_children = tuple(tree.get_children())
+        row_attribute = {"products": "_product_tree_rows",
+                         "customers": "_customer_tree_rows",
+                         "promotions": "_promotion_tree_rows"}[kind]
+        existing_rows = getattr(self, row_attribute, {})
+        # A search/sort that preserves the exact visible row objects needs no native
+        # Treeview teardown/rebuild; this avoids thousands of unnecessary Tcl calls.
+        if len(old_children) == len(rows) and all(
+                existing_rows.get(iid) is row for iid, row in zip(old_children, rows)):
+            if progress is not None:
+                progress(len(rows), len(rows))
+            if complete is not None:
+                complete()
+            return
         row_map: dict[str, dict[str, str]] = {}
         row_attribute = {"products": "_product_tree_rows",
                          "customers": "_customer_tree_rows",
@@ -3306,16 +3321,16 @@ class MainFrame(MarketingPanelMixin, ReportsPanelMixin, BackendPanelMixin, MiniA
                 return
             started = time.perf_counter()
             end = offset
-            # Keep each Tk callback deliberately short; Treeview insertion cost grows
-            # with large catalogues and the time check alone can overshoot a UI beat.
-            while end < len(rows) and end - offset < 12 and time.perf_counter() - started < 0.002:
+            # Bound both elapsed time and inserts: one Treeview insert can exceed
+            # the slice budget as the native widget grows, so cap each UI turn too.
+            while end < len(rows) and end - offset < 9 and time.perf_counter() - started < 0.002:
                 row = rows[end]
                 iid = kind[:-1] + ":" + str(id(row))
                 row_map[iid] = row
                 tree.insert("", "end", iid=iid,
                             values=tuple(row.get(key, "-") for key in columns))
                 end += 1
-            if progress is not None and (end == len(rows) or end - offset >= 12 or end % 400 == 0):
+            if progress is not None and (end == len(rows) or end - offset >= 9 or end % 400 == 0):
                 progress(end, len(rows))
             if end < len(rows):
                 schedule(lambda next_offset=end: insert_batch(next_offset))

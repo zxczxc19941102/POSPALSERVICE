@@ -7,8 +7,13 @@ import math
 import time
 import tkinter as tk
 from tkinter import ttk
+from typing import Any
 
 from report_table_ui import EMPTY_REPORT_TEXT, ReportTable
+from taste_batch import TasteBatchError, TasteBatchService, TasteBatchUncertain
+from taste_batch_ui import TasteBatchConfigDialog, TasteBatchDialog
+from taste_group_create import TasteGroupCreateService, TasteGroupDraft
+from taste_group_create_ui import TasteGroupCreateDialog
 from reports import (CHANGE_TYPES, FLOW_TYPES, SPECS, TICKET_TYPES, ReportError,
                      ReportPage, ReportQuery, ReportReader, ReportRow)
 
@@ -22,6 +27,24 @@ class ReportsPanelMixin:
         self._report_states: dict[str, dict] = {}
         self._report_jobs: dict[str, str] = {}
         self._report_windows: list[tk.Toplevel] = []
+        self._taste_batch_dialog: TasteBatchDialog | None = None
+        self._taste_batch_config: TasteBatchConfigDialog | None = None
+        self._taste_batch_service: TasteBatchService | None = None
+        self._taste_batch_scope: tuple[str, bool] | None = None
+        self._taste_batch_token: object | None = None
+        self._taste_batch_account: str = ""
+        self._taste_create_dialog: TasteGroupCreateDialog | None = None
+        self._taste_create_service: TasteGroupCreateService | None = None
+        self._taste_create_client: Any | None = None
+        self._taste_create_token: object | None = None
+        self._taste_create_account = ""
+        self._taste_create_scope: str | None = None
+        self._taste_edit_original: dict | None = None
+        self._taste_create_attempt_name = ""
+        self._taste_create_pending = False
+        self._taste_create_uncertain = False
+        self._taste_batch_write_uncertain = False
+        self._taste_batch_save_pending = False
         self._account_details_collapsed = False
         self._report_auto_collapsed = False
         panel = ttk.Frame(self.catalog_pane, padding=(6, 5))
@@ -129,6 +152,14 @@ class ReportsPanelMixin:
         button = ttk.Button(searchbar, text="查询" if kind != "tastes" else "获取口味", style="Primary.TButton", command=lambda k=kind: self._start_report_query(k))
         button.grid(row=0, column=2)
         widgets["query_button"] = button
+        if kind == "tastes":
+            batch = ttk.Button(searchbar, text="批量关联商品", command=self._open_taste_batch)
+            batch.grid(row=0, column=3, padx=(6, 0))
+            widgets["batch_button"] = batch
+            create = ttk.Button(searchbar, text="\u65b0\u589e\u53e3\u5473\u7ec4", style="Primary.TButton",
+                                command=self._open_taste_group_create)
+            create.grid(row=0, column=4, padx=(6, 0))
+            widgets["create_button"] = create
         advanced = ttk.Frame(filters)
         advanced.grid(row=2, column=0, sticky="ew")
         if kind == "stock_changes":
@@ -209,6 +240,8 @@ class ReportsPanelMixin:
             ttk.Label(footer, text="条/页（下次查询）").grid(row=0, column=4)
             widgets.update(previous=previous, next=next_button, page_size=page_size)
         menu = tk.Menu(tree, tearoff=False)
+        if kind == "tastes":
+            menu.add_command(label="\u7f16\u8f91\u53e3\u5473", command=self._report_edit_taste)
         menu.add_command(label="查看明细", command=lambda k=kind: self._report_detail(k))
         widgets["menu"] = menu
         tree.bind("<Button-3>", lambda e, k=kind: self._report_menu(e, k))
@@ -322,6 +355,16 @@ class ReportsPanelMixin:
         widgets = self._report_widgets[kind]
         widgets["query_button"].configure(state="normal")
         self._report_states[kind] = {"reader": reader, "query": query, "result": result}
+        if (kind == "tastes" and result.complete and self._taste_create_uncertain
+                and self._taste_create_account == account):
+            attempt_name = self._taste_create_attempt_name
+            found = any(attempt_name and attempt_name in row.values for row in result.rows)
+            self._taste_create_uncertain = False
+            self._taste_create_attempt_name = ""
+            widgets["status"].set(
+                "\u67e5\u8be2\u786e\u8ba4\uff1a" +
+                ("\u4e0a\u6b21\u53e3\u5473\u7ec4\u5df2\u5b58\u5728\uff0c\u8bf7\u4e0d\u8981\u91cd\u590d\u65b0\u589e"
+                 if found else "\u4e0a\u6b21\u53e3\u5473\u7ec4\u672a\u67e5\u5230\uff0c\u53ef\u91cd\u65b0\u63d0\u4ea4"))
         widgets["summary"].set(result.summary)
         if kind == "stock":
             self._filter_report_stock()
@@ -508,6 +551,69 @@ class ReportsPanelMixin:
             tree.selection_set(iid)
             self._report_detail(kind)
 
+    def _report_edit_taste(self) -> None:
+        """Open an editable native taste form only after loading the selected package."""
+        if not self._report_ready():
+            return
+        widgets = self._report_widgets["tastes"]
+        selection = widgets["tree"].selection()
+        row = widgets["row_map"].get(selection[0]) if selection else None
+        if row is None or not row.uid:
+            return
+        if self._taste_create_dialog is not None and self._taste_create_dialog.winfo_exists():
+            self._taste_create_dialog.lift()
+            return
+        account = self._account_key()
+        try:
+            client = self.app.get_client().fork_authenticated()
+        except Exception:
+            widgets["status"].set("\u65e0\u6cd5\u590d\u7528\u5f53\u524d\u767b\u5f55\u72b6\u6001\uff0c\u8bf7\u91cd\u65b0\u767b\u5f55")
+            return
+        token = object()
+        self._taste_create_token = token
+        self._taste_create_account = account
+        self._taste_create_client = client
+        self._taste_create_service = TasteGroupCreateService(client)
+        self._taste_create_scope = None
+        self._taste_edit_original = None
+        self._taste_create_pending = False
+        self._taste_create_uncertain = False
+        widgets["status"].set("\u6b63\u5728\u4ece\u540e\u53f0\u8bfb\u53d6\u53e3\u5473\u7ec4\u7f16\u8f91\u5185\u5bb9\u2026")
+
+        def load():
+            service = self._taste_create_service
+            assert service is not None
+            store_id = TasteBatchService(client).store_id()
+            package = service.load_package(store_id, row.uid)
+            if str(package.get("userId", store_id)).strip() != store_id:
+                raise TasteBatchError("\u53e3\u5473\u7ec4\u95e8\u5e97\u5f52\u5c5e\u4e0d\u5339\u914d\uff0c\u5df2\u505c\u6b62\u7f16\u8f91")
+            return store_id, package
+
+        def loaded(result: tuple[str, dict]) -> None:
+            if token is not self._taste_create_token or not self._report_ready() or self._account_key() != account:
+                return
+            store_id, package = result
+            self._taste_create_scope = store_id
+            self._taste_edit_original = package
+            try:
+                dialog = TasteGroupCreateDialog(
+                    self, on_submit=lambda draft, window: self._taste_group_create_submit(draft, window, token, account),
+                    on_close=lambda: self._taste_group_create_closed(token), initial_package=package)
+            except Exception as exc:
+                widgets["status"].set("\u540e\u53f0\u53e3\u5473\u7ec4\u6570\u636e\u4e0d\u5b8c\u6574\uff0c\u672a\u6253\u5f00\u4fee\u6539\u7a97\u53e3")
+                self._taste_group_create_closed(token)
+                return
+            self._taste_create_dialog = dialog
+            dialog.set_scope_ready(True, "\u540e\u53f0\u53e3\u5473\u7ec4\u5df2\u8bfb\u53d6\uff0c\u4fdd\u5b58\u524d\u4f1a\u590d\u6838\u95e8\u5e97")
+
+        def failed(exc: Exception) -> None:
+            if token is not self._taste_create_token or self._account_key() != account:
+                return
+            widgets["status"].set(str(exc) if isinstance(exc, TasteBatchError) else "\u540e\u53f0\u53e3\u5473\u7ec4\u8bfb\u53d6\u5931\u8d25")
+            self._taste_group_create_closed(token)
+
+        self.app.async_runner.submit(load, loaded, failed)
+
     def _report_detail(self, kind: str) -> None:
         if not self._report_ready():
             return
@@ -536,7 +642,317 @@ class ReportsPanelMixin:
         self._report_windows = [w for w in self._report_windows if w.winfo_exists()]
         self._report_windows.append(window)
 
+    def _taste_create_valid(self, token: object, account: str) -> bool:
+        return (token is self._taste_create_token and self._report_ready()
+                and self._account_key() == account)
+
+    def _open_taste_group_create(self) -> None:
+        if not self._report_ready():
+            return
+        if ("tastes", "query") in self._report_tokens:
+            self._report_widgets["tastes"]["status"].set(
+                "\u8bf7\u7b49\u5f85\u5f53\u524d\u53e3\u5473\u67e5\u8be2\u5b8c\u6210\u540e\u518d\u65b0\u589e")
+            return
+        if self._taste_create_dialog is not None and self._taste_create_dialog.winfo_exists():
+            self._taste_create_dialog.lift()
+            return
+        account = self._account_key()
+        if self._taste_create_account and self._taste_create_account != account:
+            self._taste_create_uncertain = False
+        if self._taste_create_uncertain and self._taste_create_account == account:
+            self._report_widgets["tastes"]["status"].set(
+                "\u4e0a\u6b21\u65b0\u589e\u7ed3\u679c\u672a\u786e\u8ba4\uff1b\u8bf7\u5148\u67e5\u8be2\u540e\u53f0\uff0c\u5f53\u524d\u4f1a\u8bdd\u7981\u6b62\u91cd\u590d\u63d0\u4ea4")
+            return
+        try:
+            client = self.app.get_client().fork_authenticated()
+        except Exception:
+            self._report_widgets["tastes"]["status"].set("\u65e0\u6cd5\u590d\u7528\u5f53\u524d\u767b\u5f55\u72b6\u6001\uff0c\u8bf7\u91cd\u65b0\u767b\u5f55")
+            return
+        token = object()
+        self._taste_create_token = token
+        self._taste_create_account = account
+        self._taste_create_client = client
+        self._taste_create_service = TasteGroupCreateService(client)
+        dialog = TasteGroupCreateDialog(
+            self,
+            on_submit=lambda draft, window: self._taste_group_create_submit(
+                draft, window, token, account),
+            on_close=lambda: self._taste_group_create_closed(token),
+        )
+        self._taste_create_dialog = dialog
+
+        def read_scope():
+            return TasteBatchService(client).store_id()
+
+        def scope_loaded(store_id: str) -> None:
+            if not self._taste_create_valid(token, account) or not dialog.winfo_exists():
+                return
+            self._taste_create_scope = store_id
+            dialog.set_scope_ready(True, "\u540e\u53f0\u95e8\u5e97\u4e0a\u4e0b\u6587\u5df2\u786e\u8ba4")
+
+        def scope_failed(exc: Exception) -> None:
+            if not self._taste_create_valid(token, account) or not dialog.winfo_exists():
+                return
+            dialog.set_scope_ready(False, str(exc) if isinstance(exc, TasteBatchError)
+                                   else "\u95e8\u5e97\u4e0a\u4e0b\u6587\u8bfb\u53d6\u5931\u8d25\uff0c\u8bf7\u68c0\u67e5\u767b\u5f55\u72b6\u6001\u6216\u6743\u9650")
+
+        self.app.async_runner.submit(read_scope, scope_loaded, scope_failed)
+
+    def _taste_group_create_submit(self, draft: TasteGroupDraft,
+                                   dialog: TasteGroupCreateDialog,
+                                   token: object, account: str) -> None:
+        service = self._taste_create_service
+        client = self._taste_create_client
+        expected_store = self._taste_create_scope
+        if (service is None or client is None or expected_store is None
+                or not self._taste_create_valid(token, account)):
+            dialog.show_error("\u8d26\u53f7\u6216\u95e8\u5e97\u72b6\u6001\u5df2\u53d8\u5316\uff0c\u8bf7\u5173\u95ed\u540e\u91cd\u65b0\u6253\u5f00")
+            return
+        if self._taste_create_pending:
+            return
+        if self._taste_create_uncertain:
+            dialog.show_error("\u4e0a\u6b21\u63d0\u4ea4\u7ed3\u679c\u672a\u786e\u8ba4\uff0c\u8bf7\u5148\u67e5\u8be2\u540e\u53f0\uff0c\u7981\u6b62\u91cd\u590d\u63d0\u4ea4")
+            return
+        self._taste_create_pending = True
+        self._taste_create_attempt_name = draft.name.strip()
+        original_package = self._taste_edit_original
+        self._report_widgets["tastes"]["query_button"].configure(state="disabled")
+        dialog.set_loading(True)
+
+        def create():
+            current_store = TasteBatchService(client).store_id()
+            if current_store != expected_store:
+                raise TasteBatchError("\u5f53\u524d\u95e8\u5e97\u5df2\u53d8\u5316\uff0c\u8bf7\u5173\u95ed\u7a97\u53e3\u91cd\u65b0\u6253\u5f00")
+            if original_package is not None:
+                if str(original_package.get("userId", current_store)).strip() != current_store:
+                    raise TasteBatchError("\u5f53\u524d\u95e8\u5e97\u5df2\u53d8\u5316\uff0c\u5df2\u505c\u6b62\u7f16\u8f91\u4fdd\u5b58")
+                return service.update(current_store, original_package, draft)
+            return service.create(current_store, draft)
+
+        def created(message: str) -> None:
+            if (not self._taste_create_valid(token, account) or not dialog.winfo_exists()):
+                return
+            self._taste_create_pending = False
+            self._taste_create_uncertain = False
+            self._report_widgets["tastes"]["query_button"].configure(state="normal")
+            self._taste_create_attempt_name = ""
+            self._report_widgets["tastes"]["status"].set(message)
+            self._taste_group_create_closed(token)
+            dialog.close(force=True)
+            self._start_report_query("tastes", full=True)
+
+        def failed(exc: Exception) -> None:
+            if (not self._taste_create_valid(token, account) or not dialog.winfo_exists()):
+                return
+            self._taste_create_pending = False
+            uncertain = isinstance(exc, TasteBatchUncertain) or service.write_uncertain
+            self._taste_create_uncertain = uncertain
+            self._report_widgets["tastes"]["query_button"].configure(state="normal")
+            if uncertain:
+                self._taste_create_dialog = None
+                dialog.show_error(str(exc) if isinstance(exc, TasteBatchError)
+                                  else "\u63d0\u4ea4\u7ed3\u679c\u65e0\u6cd5\u786e\u8ba4\uff1b\u8bf7\u5148\u67e5\u8be2\u540e\u53f0\uff0c\u52ff\u91cd\u590d\u63d0\u4ea4")
+                dialog.save_button.configure(state="disabled")
+                dialog.cancel_button.configure(state="normal")
+            else:
+                dialog.set_loading(False)
+                fallback = ("\u4fee\u6539\u53e3\u5473\u7ec4\u5931\u8d25" if original_package is not None
+                            else "\u65b0\u589e\u53e3\u5473\u7ec4\u5931\u8d25")
+                dialog.show_error(str(exc) if isinstance(exc, TasteBatchError)
+                                  else fallback + "\uff0c\u8bf7\u68c0\u67e5\u7f51\u7edc\u3001\u6743\u9650\u6216\u767b\u5f55\u72b6\u6001")
+
+        self.app.async_runner.submit(create, created, failed)
+
+    def _taste_group_create_closed(self, token: object) -> None:
+        if token is not self._taste_create_token:
+            return
+        if self._taste_create_pending:
+            self._taste_create_uncertain = True
+        client = self._taste_create_client
+        if client is not None:
+            try:
+                client.abort()
+            except Exception:
+                pass
+        self._taste_create_token = None
+        self._taste_create_pending = False
+        self._taste_create_client = None
+        self._taste_create_service = None
+        self._taste_create_scope = None
+        self._taste_edit_original = None
+        self._taste_create_dialog = None
+
+    def _taste_batch_valid(self, token: object) -> bool:
+        return (token is self._taste_batch_token and self._report_ready()
+                and self._taste_batch_account == self._account_key())
+
+    def _open_taste_batch(self) -> None:
+        if not self._report_ready():
+            return
+        if self._taste_batch_dialog is not None and self._taste_batch_dialog.winfo_exists():
+            self._taste_batch_dialog.lift()
+            return
+        try:
+            client = self.app.get_client().fork_authenticated()
+            service = TasteBatchService(client)
+        except Exception as exc:
+            self._report_widgets["tastes"]["status"].set(str(exc) or "无法复用当前登录状态")
+            return
+        token = object()
+        account = self._account_key()
+        self._taste_batch_service = service
+        self._taste_batch_token = token
+        self._taste_batch_account = account
+        dialog = TasteBatchDialog(
+            self,
+            on_page=lambda keyword, page: self._taste_batch_load(keyword, page, token, account),
+            on_configure=lambda uids: self._taste_batch_open_config(uids, token, account),
+            on_close=lambda: self._taste_batch_dialog_closed(token),
+        )
+        self._taste_batch_dialog = dialog
+        self._taste_batch_load("", 1, token, account)
+
+    def _taste_batch_load(self, keyword: str, page: int, token: object, account: str) -> None:
+        service = self._taste_batch_service
+        dialog = self._taste_batch_dialog
+        if service is None or dialog is None or not self._taste_batch_valid(token):
+            return
+        if dialog._request_pending:
+            return
+        scope_snapshot = self._taste_batch_scope
+        groups_snapshot = dialog.groups
+        dialog.set_loading(True, "正在读取商品和口味组…")
+        def read():
+            if scope_snapshot is None:
+                scope = service.load_scope()
+                groups = service.load_taste_groups(scope[0])
+                return scope, groups, service.load_product_page(page, 50, keyword, scope[0], scope[1])
+            scope = scope_snapshot
+            return scope, groups_snapshot, service.load_product_page(
+                page, 50, keyword, scope[0], scope[1]
+            )
+        def done(result):
+            if not self._taste_batch_valid(token) or not dialog.winfo_exists():
+                return
+            scope, groups, product_page = result
+            self._taste_batch_scope = scope
+            dialog.set_groups(groups)
+            dialog.set_page(product_page.products, product_page.total, product_page.page, product_page.page_size)
+        def failed(exc):
+            if not self._taste_batch_valid(token) or not dialog.winfo_exists():
+                return
+            dialog.set_loading(False, str(exc) if isinstance(exc, TasteBatchError)
+                               else "商品读取失败，请检查登录状态、权限或网络")
+        self.app.async_runner.submit(read, done, failed)
+
+    def _taste_batch_open_config(self, product_uids: list[str], token: object, account: str) -> None:
+        if not self._taste_batch_valid(token) or self._taste_batch_scope is None:
+            return
+        if self._taste_batch_config is not None and self._taste_batch_config.winfo_exists():
+            self._taste_batch_config.lift()
+            return
+        service = self._taste_batch_service
+        source_dialog = self._taste_batch_dialog
+        if service is None or source_dialog is None or not source_dialog.groups:
+            if source_dialog is not None:
+                source_dialog.show_error("\u5f53\u524d\u8d26\u53f7\u6ca1\u6709\u53ef\u7528\u53e3\u5473\u7ec4")
+            return
+        config = TasteBatchConfigDialog(
+            self,
+            groups=source_dialog.groups,
+            product_count=len(product_uids),
+            on_save=lambda action, selected, recommended, window: self._taste_batch_save(
+                product_uids, action, selected, recommended, window, token, account, source_dialog.groups
+            ),
+            on_close=self._taste_batch_config_closed,
+        )
+        self._taste_batch_config = config
+
+    def _taste_batch_config_closed(self) -> None:
+        self._taste_batch_config = None
+
+    def _taste_batch_save(self, product_uids: list[str], action: str,
+                          selected: dict[str, set[str]], recommended: dict[str, str],
+                          window: TasteBatchConfigDialog, token: object, account: str,
+                          groups: tuple[Any, ...]) -> None:
+        service = self._taste_batch_service
+        scope = self._taste_batch_scope
+        if (service is None or scope is None or not self._taste_batch_valid(token)
+                or account != self._account_key()):
+            window.finish("账号状态已变化，请重新打开批量设置", success=False)
+            return
+        if self._taste_batch_save_pending:
+            return
+        if self._taste_batch_write_uncertain:
+            window.finish("上次提交结果未确认；请先核对后台，当前会话禁止再次提交", success=False, uncertain=True)
+            return
+        self._taste_batch_write_uncertain = True
+        self._taste_batch_save_pending = True
+        window.set_loading(True)
+        def save():
+            current_scope = service.load_scope()
+            if current_scope != scope:
+                raise TasteBatchError("\u5f53\u524d\u95e8\u5e97\u6216\u540c\u6b65\u72b6\u6001\u5df2\u53d8\u5316\uff0c\u8bf7\u91cd\u65b0\u6253\u5f00\u6279\u91cf\u5173\u8054\u5546\u54c1")
+            return service.save(scope[0], scope[1], product_uids, action, groups, selected, recommended)
+        def done(text):
+            if not self._taste_batch_valid(token) or account != self._account_key() or not window.winfo_exists():
+                return
+            self._taste_batch_save_pending = False
+            self._taste_batch_write_uncertain = False
+            self._report_widgets["tastes"]["status"].set(text)
+            if self._taste_batch_dialog is not None:
+                self._taste_batch_dialog._set_status(text)
+            window.finish(text, success=True)
+            self._report_tokens.pop(("tastes", "query"), None)
+            self._start_report_query("tastes", full=True)
+            self._taste_batch_config = None
+        def failed(exc):
+            if not self._taste_batch_valid(token) or account != self._account_key() or not window.winfo_exists():
+                return
+            self._taste_batch_save_pending = False
+            uncertain = isinstance(exc, TasteBatchUncertain)
+            self._taste_batch_write_uncertain = uncertain
+            window.finish(str(exc) if isinstance(exc, TasteBatchError)
+                          else "批量设置失败，请检查登录状态、权限或网络",
+                          success=False, uncertain=uncertain)
+        self.app.async_runner.submit(save, done, failed)
+
+    def _taste_batch_dialog_closed(self, token: object) -> None:
+        if self._taste_batch_token is not token:
+            return
+        if self._taste_batch_save_pending:
+            self._taste_batch_write_uncertain = True
+        self._taste_batch_save_pending = False
+        self._taste_batch_token = None
+        if self._taste_batch_service is not None:
+            self._taste_batch_service.client.abort()
+        if self._taste_batch_config is not None and self._taste_batch_config.winfo_exists():
+            self._taste_batch_config.force_close()
+        self._taste_batch_dialog = None
+        self._taste_batch_config = None
+        self._taste_batch_service = None
+        self._taste_batch_scope = None
+        self._taste_batch_account = ""
+
     def _stop_reports_work(self) -> None:
+        if self._taste_create_pending:
+            self._taste_create_uncertain = True
+        if self._taste_create_dialog is not None and self._taste_create_dialog.winfo_exists():
+            self._taste_create_dialog.close(force=True)
+        elif self._taste_create_client is not None:
+            self._taste_create_client.abort()
+        self._taste_create_token = None
+        self._taste_create_pending = False
+        self._taste_create_service = None
+        self._taste_create_client = None
+        self._taste_create_scope = None
+        if self._taste_batch_save_pending:
+            self._taste_batch_write_uncertain = True
+        if self._taste_batch_dialog is not None and self._taste_batch_dialog.winfo_exists():
+            self._taste_batch_dialog.force_close()
+        elif self._taste_batch_service is not None:
+            self._taste_batch_service.client.abort()
+        self._taste_batch_token = None
         self._report_tokens.clear()
         for kind, widgets in self._report_widgets.items():
             self._cancel_report_render(kind)
